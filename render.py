@@ -1,5 +1,4 @@
 """Картинки бота: SVG-рядок → PNG через resvg. Мотив один: у будинку 24 вікна, по одному на годину."""
-import math
 import random
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -20,7 +19,6 @@ FILL = {"1": LIGHT, "0": "url(#off)", "?": MAYBE}
 
 DEFS = f"""<defs>
 <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#0A0E2A"/><stop offset="1" stop-color="#1C2159"/></linearGradient>
-<linearGradient id="sun" gradientUnits="userSpaceOnUse" x1="200" y1="250" x2="880" y2="950"><stop offset="0" stop-color="#FFD873"/><stop offset="1" stop-color="#FFB02E"/></linearGradient>
 <radialGradient id="halo"><stop offset="0" stop-color="{LIGHT}" stop-opacity=".28"/><stop offset="1" stop-color="{LIGHT}" stop-opacity="0"/></radialGradient>
 <radialGradient id="siren"><stop offset="0" stop-color="{REMOVED}" stop-opacity=".6"/><stop offset="1" stop-color="{REMOVED}" stop-opacity="0"/></radialGradient>
 <pattern id="off" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="14" height="14" fill="{DARK}"/><rect width="5" height="14" fill="#4A519F"/></pattern>
@@ -82,13 +80,26 @@ def house(x, y, w, h, cols, slots: str | None) -> str:
     return "".join(out)
 
 
-def arc(cx, cy, r, a, b, color, width, pad=0.0) -> str:
-    """Дуга між півгодинами a і b; північ угорі."""
-    if b - a >= 48:
-        return f'<circle cx="{cx}" cy="{cy}" r="{r}" fill="none" stroke="{color}" stroke-width="{width}"/>'
-    t0, t1 = (math.radians(v * 7.5 - 90) for v in (a + pad, b - pad))
-    return (f'<path d="M{cx + r * math.cos(t0):.2f} {cy + r * math.sin(t0):.2f}A{r} {r} 0 {int(b - a > 24)} 1 '
-            f'{cx + r * math.cos(t1):.2f} {cy + r * math.sin(t1):.2f}" fill="none" stroke="{color}" stroke-width="{width}"/>')
+def table(slots: str, y: float, strip: list[tuple[float, float, str]], now: datetime | None) -> list[str]:
+    """Години в ряд, як на сайті ДТЕК. strip — тонка смуга під ними: (від, до, колір) у півгодинах."""
+    x0, w, head, cell = 64, 952 / 24, 104, 112
+    top = y + head
+    b = [f'<clipPath id="tbl"><rect x="{x0}" y="{y}" width="952" height="{head + cell}" rx="18"/></clipPath><g clip-path="url(#tbl)">',
+         rect(x0, y, 952, head, "#FFFFFF", 0, 'fill-opacity=".1"')]
+    b += [rect(x0 + s * w / 2, top, (e - s) * w / 2, cell, FILL[ch]) for ch in "10?" for s, e in spans(c == ch for c in slots)]
+    b += [rect(x0 + h * w - 1, y, 2, head + cell, HOLE) for h in range(1, 24)] + ["</g>"]
+    for h in range(24):
+        cx, current = x0 + (h + .5) * w, now and now.hour == h
+        b.append(f'<g transform="translate({cx + 8:.1f} {y + head / 2}) rotate(-90)">'
+                 + text(0, 0, f"{h:02}-{h + 1:02}", 25, LIGHT if current else INK, 800 if current else 700, "middle") + "</g>")
+        if slots[h * 2:h * 2 + 2] == "00":
+            b.append(f'<g transform="translate({cx:.1f} {top + cell / 2})"><path d="M4 -24L-12 4H-2L-5 24L12 -6H2L8 -24Z" fill="#fff"/>'
+                     f'<path d="M-15 -17L15 17" stroke="{DARK}" stroke-width="7"/><path d="M-15 -17L15 17" stroke="#fff" stroke-width="3" stroke-linecap="round"/></g>')
+    b += [rect(x0 + s * w / 2, top + cell + 10, max(2, (e - s) * w / 2 - 1), 20, color, 4) for s, e, color in strip]
+    if now:
+        x = x0 + (now.hour * 60 + now.minute) / 1440 * 952
+        b.append(f'<rect x="{x - 4:.1f}" y="{top - 10}" width="8" height="{cell + 20}" rx="4" fill="#fff" stroke="{HOLE}" stroke-width="3"/>')
+    return b
 
 
 def chips(items: list[tuple[str, str, str]], y: float, style: str) -> list[str]:
@@ -111,51 +122,33 @@ def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", ol
             now: datetime | None = None, state: tuple | None = None, warning: str = "",
             fact: str = "", live: bool | None = None) -> str:
     """fact — доба за датчиком (dtek.fact_day), live — чи є світло просто зараз; без датчика порожні."""
-    dy = 64 if warning else 0
-    cx, cy, r = 540, 606 + dy, 322
+    top = 284 if warning else 216
     b = header(title, human(day), queue)
     if warning:
         b += [rect(64, 196, 952, 56, REMOVED, 28), text(540, 234, warning, 27, anchor="middle")]
     lit = slots.count("1")
-    b.append(f'<circle cx="{cx}" cy="{cy}" r="470" fill="url(#halo)" opacity="{lit / 48:.2f}"/>')
-
-    for ch, color in (("1", "url(#sun)"), ("0", "url(#off)"), ("?", MAYBE)):
-        b += [arc(cx, cy, r, s, e, color, 66, .07) for s, e in spans(c == ch for c in slots)]
-    for h in range(24):
-        t = math.radians(h * 15 - 90)
-        x, y = math.cos(t), math.sin(t)
-        if h % 3 == 0:
-            b.append(text(cx + 388 * x, cy + 388 * y + 10, h, 28, MUTED, anchor="middle"))
-        b.append(f'<circle cx="{cx + 365 * x:.1f}" cy="{cy + 365 * y:.1f}" r="{3 if h % 3 else 0}" fill="{MUTED}" opacity=".5"/>')
-
-    plus, minus = diff(old, slots) if old else ([], [])
-    b += [arc(cx, cy, 276, s, e, ADDED, 14) for s, e in plus] + [arc(cx, cy, 276, s, e, REMOVED, 14) for s, e in minus]
-
-    if not plus and not minus:  # факт — тонке кільце всередині графіка
-        for ch, color in (("1", LIGHT), ("0", DARK)):
-            b += [arc(cx, cy, 276, s / 30, e / 30, color, 10) for s, e in spans(c == ch for c in fact)]
-
-    if now:
-        t = (now.hour * 60 + now.minute) / 4
-        b.append(f'<g transform="rotate({t:.2f} {cx} {cy})"><rect x="{cx - 5}" y="{cy - 366}" width="10" height="92" rx="5" '
-                 f'fill="#fff" stroke="#11163A" stroke-width="4"/><circle cx="{cx}" cy="{cy - 274}" r="11" fill="#fff" stroke="#11163A" stroke-width="4"/></g>')
-
-    b.append(house(cx - 135, cy - 178, 270, 204, 6, slots))
+    b += [f'<circle cx="199" cy="{top + 110}" r="260" fill="url(#halo)" opacity="{lit / 48:.2f}"/>', house(68, top + 22, 262, 190, 6, slots)]
     if now and state:
         on, until = state
         planned, on = on, on if live is None else live
-        big = "Світло є" if on else "Світла немає"
         small = f"до {until:%H:%M}" if until else "до кінця доби"
         if until and until.date() != day:
             small += " завтра"
         if on != planned:
             small = "поза графіком"
-        b += [text(cx, cy + 92, big, 50, weight=800, anchor="middle"), text(cx, cy + 142, small, 38, LIGHT if on else MUTED, anchor="middle"),
-              text(cx, cy + 186, f"{'за графіком' if live is None else 'наживо'}, {now:%H:%M}", 26, MUTED, 500, "middle")]
+        b += [text(384, top + 92, "Світло є" if on else "Світла немає", 66, weight=800), text(386, top + 148, small, 42, LIGHT if on else MUTED),
+              text(386, top + 196, f"{'за графіком' if live is None else 'наживо'}, {now:%H:%M}", 27, MUTED, 500)]
     else:
-        b += [text(cx, cy + 98, dur(lit), 52, weight=800, anchor="middle"), text(cx, cy + 146, "зі світлом", 34, MUTED, 500, "middle")]
+        b += [text(384, top + 110, dur(lit), 66, weight=800), text(386, top + 162, "зі світлом", 38, MUTED, 500)]
 
-    y = cy + 466
+    plus, minus = diff(old, slots) if old else ([], [])
+    if plus or minus:
+        strip = [(s, e, ADDED) for s, e in plus] + [(s, e, REMOVED) for s, e in minus]
+    else:
+        strip = [(s / 30, e / 30, color) for ch, color in (("1", LIGHT), ("0", DARK)) for s, e in spans(c == ch for c in fact)]
+    b += table(slots, top + 252, strip, now)
+
+    y = top + 252 + 216 + (78 if strip else 54)
     out = outages(slots)
     if plus or minus:
         b += [rect(64, y - 24, 30, 30, ADDED, 8), text(106, y + 2, "світло додали", 28, MUTED, 500),
@@ -183,7 +176,7 @@ def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", ol
                      dur((e - s) / 30), DARK) for s, e in real], y + 78,
                    f'fill-opacity="0" stroke="{MUTED}" stroke-opacity=".45" stroke-width="2"')
         y += 78 + chips_height(len(real)) if real else 60
-    h = max(1350 + dy, y + 78)
+    h = round(y + 92)
     return page(h, b + footer(h - 32, updated), day.toordinal())
 
 

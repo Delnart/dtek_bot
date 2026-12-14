@@ -134,7 +134,7 @@ def day_card(day: date, head: str = "", old: str | None = None) -> tuple[str, st
     if off := spans(c == "0" for c in real):
         text.append(f"📡 Насправді не було: {ranges((a / 30, b / 30) for a, b in off)}")
     if real.strip():
-        text.append("Тонке кільце всередині показує, як було насправді.")
+        text.append("Тонка смуга під графіком показує, як було насправді.")
     if warn:
         text.append(f"\n🚨 {warn}")
     svg = render.day_svg("Новий графік" if old else name, day, days[day], QUEUE, updated[:5] + updated[10:] if day >= today else "",
