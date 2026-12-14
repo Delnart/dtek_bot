@@ -70,7 +70,7 @@ Render Free засинає після 15 хв без запитів, тому б
 
 ## Команди
 
-`/today`, `/tomorrow`, `/yesterday`, `/week`, `/remind` (нагадування за 15 хв), `/stop`, `/start`
+`/now` (чи є світло зараз), `/today`, `/tomorrow`, `/yesterday`, `/week`, `/remind` (нагадування за 15 хв), `/stop`, `/start`
 
 ## Звідки дані
 

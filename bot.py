@@ -71,6 +71,7 @@ power_since: datetime | None = None  # відколи працює датчик
 last_beat: datetime
 
 KEYBOARD = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, keyboard=[
+    [KeyboardButton(text="⚡ Світло зараз")],
     [KeyboardButton(text="💡 Сьогодні"), KeyboardButton(text="🌅 Завтра")],
     [KeyboardButton(text="🕰 Учора"), KeyboardButton(text="📊 Тиждень")],
     [KeyboardButton(text="⏰ Нагадування")],
@@ -109,6 +110,43 @@ def describe(slots: str) -> str:
     return "\n".join(x for x in lines if x) + f"\n💡 Зі світлом: {dur(slots.count('1'))}" if off or maybe else "🎉 Відключень немає весь день"
 
 
+def next_switch(state: tuple, t: datetime) -> str:
+    """«вимкнуть о 20:30, через 2 год» за результатом status(), коли state[1] відоме."""
+    when = "" if state[1].date() == t.date() else "завтра "
+    left = dur((state[1].replace(tzinfo=KYIV) - t).total_seconds() / 1800)
+    return f"{'вимкнуть' if state[0] else 'увімкнуть'} {when}о {state[1]:%H:%M}, через {left}"
+
+
+def now_card() -> tuple[str, str]:
+    t, plan, start = now(), status(days, now()), dark_since()
+    on = not start if power_since else plan[0] if plan else None
+    if on is None:
+        return render.alert_svg("Стан невідомий", "ще немає графіка", "off", False, QUEUE), "Графіка на сьогодні ще немає." + stale_note()
+    title = "Світло є" if on else "Світла немає"
+    text = [f"{'🟢' if on else '🔴'} <b>{title}</b>"]
+    if power_since:
+        seen = [b for b in outs.values() if b]
+        since = (start or max(seen, default=power_since)).astimezone(KYIV)
+        sub = f"уже {dur((t - since).total_seconds() / 1800)}"
+        at = f"{since:%H:%M}" if since.date() == t.date() else f"{since:%d.%m %H:%M}"
+        text[0] += f", {sub}" + (f" (з {at})" if start or seen else f" (датчик працює з {at})")
+        # датчик шле сигнал щохвилини; сповіщення прийде лише після SILENCE, а тут чесно кажемо одразу
+        if on and t - last_beat > timedelta(minutes=2, seconds=30):
+            sub = f"датчик мовчить {dur((t - last_beat).total_seconds() / 1800)}"
+            text.append(f"⚠️ {sub.capitalize()}: світло могло щойно зникнути або немає інтернету.")
+    else:
+        sub = "за графіком"
+        text[0] += " за графіком"
+    if plan:
+        if plan[0] != on:
+            text.append(f"За графіком {'світло мало б бути' if plan[0] else 'світла не мало б бути'}.")
+        if plan[1]:
+            text.append(f"\n📅 Далі за графіком: {next_switch(plan, t)}")
+    if warn := warning():
+        text.append(f"\n🚨 {warn}")
+    return render.alert_svg(title, sub, "off", on, QUEUE), "\n".join(text) + stale_note()
+
+
 def day_card(day: date, head: str = "", old: str | None = None) -> tuple[str, str]:
     t, today = now(), now().date()
     name = {0: "Сьогодні", 1: "Завтра", -1: "Учора"}.get((day - today).days, "Графік")
@@ -124,9 +162,7 @@ def day_card(day: date, head: str = "", old: str | None = None) -> tuple[str, st
         text.append("")
     text.append(describe(days[day]))
     if state and state[1]:
-        left = dur((state[1].replace(tzinfo=KYIV) - t).total_seconds() / 1800)
-        when = "" if state[1].date() == day else "завтра "
-        text.append(f"\n{'🔌 Вимкнуть' if state[0] else '🔆 Увімкнуть'} {when}о {state[1]:%H:%M}, через {left}")
+        text.append(f"\n{'🔌' if state[0] else '🔆'} {next_switch(state, t).capitalize()}")
     live = not dark_since() if is_today and power_since else None
     if live is not None:
         text.append("\n🟢 Зараз світло є" if live else f"\n🔴 Зараз світла немає, з {dark_since().astimezone(KYIV):%H:%M}")
@@ -422,6 +458,12 @@ async def stop(m: Message) -> None:
     await m.answer("🔕 Більше не турбуватиму. Команди працюють і далі, а повернути сповіщення можна через /start.")
 
 
+@dp.message(Command("now"))
+@dp.message(F.text == "⚡ Світло зараз")
+async def light_now(m: Message) -> None:
+    await send(m.chat.id, *now_card())
+
+
 @dp.message(Command("today"))
 @dp.message(F.text == "💡 Сьогодні")
 async def today(m: Message) -> None:
@@ -494,7 +536,7 @@ async def main() -> None:
     await web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", 10000))).start()
 
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
-        ("today", "Графік на сьогодні"), ("tomorrow", "Графік на завтра"), ("yesterday", "Графік за вчора"),
+        ("now", "Чи є світло зараз"), ("today", "Графік на сьогодні"), ("tomorrow", "Графік на завтра"), ("yesterday", "Графік за вчора"),
         ("week", "Тиждень на одній картинці"), ("remind", "Нагадування за 15 хв"), ("stop", "Вимкнути сповіщення"))])
     loops = asyncio.gather(sync_loop(), remind_loop(), power_loop())
     if PUBLIC_URL:
