@@ -91,6 +91,22 @@ def arc(cx, cy, r, a, b, color, width, pad=0.0) -> str:
             f'{cx + r * math.cos(t1):.2f} {cy + r * math.sin(t1):.2f}" fill="none" stroke="{color}" stroke-width="{width}"/>')
 
 
+def chips(items: list[tuple[str, str, str]], y: float, style: str) -> list[str]:
+    """Плашки (підпис, дрібний текст, колір риски) по три в ряд; понад шість не влізе, решта є в підписі."""
+    if len(items) > 6:
+        items = items[:5] + [(f"ще {len(items) - 5}", "у підписі", MUTED)]
+    b = []
+    for n, (label, sub, color) in enumerate(items):
+        x, yy = 64 + n % 3 * 324, y + n // 3 * 96
+        b += [rect(x, yy, 304, 84, "#FFFFFF", 20, style), rect(x + 18, yy + 18, 8, 48, color, 4),
+              text(x + 42, yy + 39, label, 31, weight=800), text(x + 42, yy + 69, sub, 23, MUTED, 500)]
+    return b
+
+
+def chips_height(n: int) -> int:
+    return (min(n, 6) + 2) // 3 * 96 - 12
+
+
 def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", old: str | None = None,
             now: datetime | None = None, state: tuple | None = None, warning: str = "",
             fact: str = "", live: bool | None = None) -> str:
@@ -150,17 +166,25 @@ def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", ol
     y += 32
     if not out:
         b += [rect(64, y, 952, 100, LIGHT, 24), text(540, y + 65, "Без відключень увесь день", 42, "#1A1F4D", 800, "middle")]
-    for n, (s, e) in enumerate(out[:6]):
-        if len(out) > 6 and n == 5:
-            label, sub = f"ще {len(out) - 5}", "у підписі"
-        else:
-            label, sub = f"{clock(s)} – {clock(e)}", dur(e - s)
-            if "?" in slots[s:e]:
-                sub += ", можливо"
-        x, yy = 64 + n % 3 * 324, y + n // 3 * 96
-        b += [rect(x, yy, 304, 84, "#FFFFFF", 20, 'fill-opacity=".09"'), rect(x + 18, yy + 18, 8, 48, MAYBE if "?" in slots[s:e] else DARK, 4),
-              text(x + 42, yy + 39, label, 31, weight=800), text(x + 42, yy + 69, sub, 23, MUTED, 500)]
-    return page(1350 + dy, b + footer(1318 + dy, updated), day.toordinal())
+    maybe = {o: "?" in slots[o[0]:o[1]] for o in out}
+    b += chips([(f"{clock(s)} – {clock(e)}", dur(e - s) + (", можливо" if m else ""), MAYBE if m else DARK)
+                for (s, e), m in maybe.items()], y, 'fill-opacity=".09"')
+    y += chips_height(len(out)) if out else 100
+
+    if fact.strip():
+        real, known = spans(c == "0" for c in fact), len(fact.rstrip())
+        since = len(fact) - len(fact.lstrip())
+        head = f"Насправді без світла {dur(fact.count('0') / 30)}" if real else "Насправді світло не зникало"
+        b.append(text(64, y + 54, head, 28))
+        if since:
+            b.append(text(1016, y + 54, f"датчик працює з {clock(since / 30)}", 23, MUTED, 500, "end"))
+        # останнє відключення, що триває, ще не має кінця
+        b += chips([(f"з {clock(s / 30)}" if live is False and e == known else f"{clock(s / 30)} – {clock(e / 30)}",
+                     dur((e - s) / 30), DARK) for s, e in real], y + 78,
+                   f'fill-opacity="0" stroke="{MUTED}" stroke-opacity=".45" stroke-width="2"')
+        y += 78 + chips_height(len(real)) if real else 60
+    h = max(1350 + dy, y + 78)
+    return page(h, b + footer(h - 32, updated), day.toordinal())
 
 
 def week_stats(days: dict[date, str], monday: date) -> dict:
