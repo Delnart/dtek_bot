@@ -48,8 +48,9 @@ def diff(old: str, new: str) -> tuple[list, list]:
             spans(b != "1" and a == "1" for a, b in pairs))
 
 
-def clock(i: int) -> str:
-    return f"{i // 2:02}:{i % 2 * 30:02}"
+def clock(i: float) -> str:
+    m = round(i * 30)
+    return f"{m // 60:02}:{m % 60:02}"
 
 
 def dur(halves: float) -> str:
@@ -77,6 +78,22 @@ def status(days: dict[date, str], now: datetime) -> tuple[bool, datetime | None]
         if (line[j] == "1") != lit:
             return lit, datetime(today.year, today.month, today.day) + timedelta(minutes=30 * j)
     return lit, None
+
+
+def fact_day(day: date, outs: dict, since: datetime | None, now: datetime) -> str:
+    """Доба за датчиком, 1440 хвилин: "1" світло було, "0" не було, " " невідомо. outs: {початок: кінець або None}."""
+    line = [" "] * 1440
+    midnight = datetime(day.year, day.month, day.day)
+    for a, b, c in [(since, now, "1"), *((a, b or now, "0") for a, b in outs.items())] if since else []:
+        i, j = (min(1440, max(0, int((x.astimezone(KYIV).replace(tzinfo=None) - midnight).total_seconds() // 60))) for x in (a, b))
+        line[i:j] = c * (j - i)
+    return "".join(line)
+
+
+def match(slots: str, fact: str) -> tuple[int, int]:
+    """(хвилин збіглося з графіком, хвилин порівняно); «можливо» не рахуємо."""
+    pairs = [(slots[m // 30], f) for m, f in enumerate(fact) if f != " " and slots[m // 30] != "?"]
+    return sum(a == b for a, b in pairs), len(pairs)
 
 
 # --- Оголошення з сайту («За наказом НЕК Укренерго сьогодні діють…») ---

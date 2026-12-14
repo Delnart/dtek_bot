@@ -1,6 +1,7 @@
 """Телеграм-бот графіків відключень для однієї черги в Подільську. Змінні середовища — у README."""
 import asyncio
 import hashlib
+import hmac
 import html
 import logging
 import os
@@ -19,7 +20,8 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from aiohttp import web
 
 import render
-from dtek import KYIV, banner_changes, clock, diff, dur, human, parse_banner, parse_days, ranges, spans, status
+from dtek import (KYIV, banner_changes, clock, diff, dur, fact_day, human, match, parse_banner, parse_days,
+                  ranges, spans, status)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 log = logging.getLogger("svitlo")
@@ -39,10 +41,17 @@ POLL_SECONDS = 120
 STALE = timedelta(hours=2)
 LEAD = timedelta(minutes=15)  # за скільки нагадувати; межі графіка кратні 30 хв
 
+# Датчик світла: пристрій, увімкнений лише в розетку, щохвилини шле сюди свій аптайм (див. README)
+POWER_KEY = os.environ.get("POWER_KEY", "")
+SILENCE = timedelta(minutes=5)  # довше за перезавантаження роутера
+# Щойно світло дали, роутер перемикають із павербанка на розетку, і Wi-Fi може зникнути надовго
+SILENCE_AFTER_RETURN, AFTER_RETURN = timedelta(minutes=15), timedelta(hours=1)
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS subscribers (chat_id bigint PRIMARY KEY, remind boolean NOT NULL DEFAULT false);
 CREATE TABLE IF NOT EXISTS days (day date PRIMARY KEY, slots text NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key text PRIMARY KEY, value text NOT NULL);
+CREATE TABLE IF NOT EXISTS outages (start timestamptz PRIMARY KEY, stop timestamptz);
 """
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
@@ -57,6 +66,9 @@ banner_gone = False
 updated = ""
 synced: datetime | None = None
 file_ids: dict[str, str] = {}
+outs: dict[datetime, datetime | None] = {}  # фактичні відключення; None — світла немає досі
+power_since: datetime | None = None  # відколи працює датчик
+last_beat: datetime
 
 KEYBOARD = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, keyboard=[
     [KeyboardButton(text="💡 Сьогодні"), KeyboardButton(text="🌅 Завтра")],
@@ -67,6 +79,14 @@ KEYBOARD = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, keyboar
 
 def now() -> datetime:
     return datetime.now(KYIV)
+
+
+def dark_since() -> datetime | None:
+    return next((a for a, b in outs.items() if b is None), None)
+
+
+def fact(day: date) -> str:
+    return fact_day(day, outs, power_since, now())
 
 
 # --- Тексти й картки ---
@@ -107,10 +127,18 @@ def day_card(day: date, head: str = "", old: str | None = None) -> tuple[str, st
         left = dur((state[1].replace(tzinfo=KYIV) - t).total_seconds() / 1800)
         when = "" if state[1].date() == day else "завтра "
         text.append(f"\n{'🔌 Вимкнуть' if state[0] else '🔆 Увімкнуть'} {when}о {state[1]:%H:%M}, через {left}")
+    live = not dark_since() if is_today and power_since else None
+    if live is not None:
+        text.append("\n🟢 Зараз світло є" if live else f"\n🔴 Зараз світла немає, з {dark_since().astimezone(KYIV):%H:%M}")
+    real = fact(day) if not old else ""
+    if off := spans(c == "0" for c in real):
+        text.append(f"📡 Насправді не було: {ranges((a / 30, b / 30) for a, b in off)}")
+    if real.strip():
+        text.append("Тонке кільце всередині показує, як було насправді.")
     if warn:
         text.append(f"\n🚨 {warn}")
     svg = render.day_svg("Новий графік" if old else name, day, days[day], QUEUE, updated[:5] + updated[10:] if day >= today else "",
-                         old, t if is_today else None, state, warn)
+                         old, t if is_today else None, state, warn, real, live)
     return svg, "\n".join(text) + stale_note()
 
 
@@ -118,18 +146,24 @@ def week_card(back: int) -> tuple[str, str, InlineKeyboardMarkup | None]:
     today = now().date()
     monday = today - timedelta(today.weekday() + 7 * back)
     st = render.week_stats(days, monday)
+    facts = {d: fact(d) for d in (monday + timedelta(i) for i in range(7))}
     text = [f"<b>{'Цей тиждень' if not back else 'Минулий тиждень' if back == 1 else 'Тиждень'}</b>"]
     if st["known"]:
         text.append(f"💡 У середньому зі світлом {dur(round(st['avg']))} на добу")
         if st["vs_prev"]:
             text.append(f"{'📈' if st['vs_prev'] > 0 else '📉'} На {dur(abs(st['vs_prev']))} {'більше' if st['vs_prev'] > 0 else 'менше'} "
                         "світла, ніж за ті самі дні тижнем раніше")
-        text.append("\nЦе за графіком ДТЕК, а не за фактичними відключеннями.")
+        pairs = [match(days[d], f) for d, f in facts.items() if d in days]
+        if total := sum(n for _, n in pairs):
+            text.append(f"📡 Насправді без світла: {dur(sum(f.count('0') for f in facts.values()) / 30)}")
+            text.append(f"🎯 Збіг із графіком: {sum(m for m, _ in pairs) * 100 // total}%")
+        else:
+            text.append("\nЦе за графіком ДТЕК, а не за фактичними відключеннями.")
     else:
         text.append("Даних за цей тиждень немає.")
     older = any(monday - timedelta(i) in days for i in range(1, 8))
     markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Тиждень раніше", callback_data=f"week:{back + 1}")]])
-    return render.week_svg(days, monday, today, QUEUE, updated[:5] + updated[10:] if not back else ""), "\n".join(text), markup if older else None
+    return render.week_svg(days, monday, today, QUEUE, updated[:5] + updated[10:] if not back else "", facts), "\n".join(text), markup if older else None
 
 
 async def send(chat: int, svg: str, caption: str, markup=KEYBOARD) -> None:
@@ -185,6 +219,77 @@ async def announce_banner(new: list, gone: list) -> None:
         text = [f"✅ <b>{title}</b>", "", "На сайті ДТЕК цього повідомлення більше немає."]
     svg = render.alert_svg(title, "за повідомленням ДТЕК", top.kind, good, QUEUE)
     await broadcast(lambda chat: send(chat, svg, "\n".join(text)))
+
+
+async def announce_power(on: bool, start: datetime, stop: datetime | None = None) -> None:
+    a = start.astimezone(KYIV)
+    plan = status(days, now())
+    if on:
+        gone = dur((stop - start).total_seconds() / 1800)
+        title, sub = "Світло є!", f"не було {gone}"
+        text = f"🟢 <b>Світло є!</b>\nНе було {gone}: з {a:%H:%M} до {stop.astimezone(KYIV):%H:%M}."
+        if plan and plan[0] and plan[1]:
+            text += f"\nЗа графіком вимкнуть о {plan[1]:%H:%M}."
+    else:
+        title, sub = "Світло зникло", f"близько {a:%H:%M}"
+        text = f"🔴 <b>Світло зникло</b> близько {a:%H:%M}."
+        if plan and plan[0]:
+            text += "\nЗа графіком воно мало б бути."
+        elif plan and plan[1]:
+            text += f"\nЗа графіком увімкнуть о {plan[1]:%H:%M}."
+    svg = render.alert_svg(title, sub, "off", on, QUEUE)
+    await broadcast(lambda chat: send(chat, svg, text))
+
+
+# --- Датчик світла ---
+
+async def beat(r: web.Request) -> web.Response:
+    """Сигнал датчика. Аптайм відрізняє відключення (пристрій щойно завантажився) від паузи в інтернеті."""
+    global power_since, last_beat
+    if not hmac.compare_digest(r.headers.get("Authorization", "").encode(), f"Bearer {POWER_KEY}".encode()):
+        return web.Response(status=401, text="wrong key")
+    uptime = str((await r.post()).get("uptime", ""))
+    if not re.fullmatch(r"[0-9]{1,9}", uptime):
+        return web.Response(status=400, text="uptime?")
+    t = now()
+    boot, start = t - timedelta(seconds=int(uptime)), dark_since()
+    if not power_since:
+        await save("meta", "power_since", t.isoformat())
+        power_since = t
+    if start and boot > start:
+        await pool.execute("UPDATE outages SET stop = $2 WHERE start = $1", start, boot)
+        outs[start] = boot
+    elif start:
+        await pool.execute("DELETE FROM outages WHERE start = $1", start)
+        del outs[start]
+    last_beat = t
+    if start and boot > start:
+        await announce_power(True, start, boot)
+    elif start:
+        await broadcast(lambda chat: bot.send_message(
+            chat, f"🟢 <b>Хибна тривога.</b> З {start.astimezone(KYIV):%H:%M} не було інтернету, а світло не зникало."))
+    return web.Response(text="ok")
+
+
+async def check_power() -> None:
+    if not power_since or dark_since():
+        return
+    back = max((b for b in outs.values() if b), default=None)
+    limit = SILENCE_AFTER_RETURN if back and last_beat - back < AFTER_RETURN else SILENCE
+    if now() - last_beat > limit:
+        start = last_beat
+        await pool.execute("INSERT INTO outages (start) VALUES ($1) ON CONFLICT DO NOTHING", start)
+        outs[start] = None
+        await announce_power(False, start)
+
+
+async def power_loop() -> None:
+    while True:
+        await asyncio.sleep(30)
+        try:
+            await check_power()
+        except Exception:
+            log.exception("перевірка світла не вдалася")
 
 
 # --- Дані ---
@@ -360,13 +465,19 @@ async def toggle_remind(m: Message) -> None:
 # --- Запуск ---
 
 async def main() -> None:
-    global pool, http, banner
+    global pool, http, banner, power_since, last_beat
     http = aiohttp.ClientSession(headers={"User-Agent": "svitlo-bot"})
     # min_size=0 і короткі з'єднання, щоб база могла заснути; без кешу запитів працює і через pooler
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=0, max_size=4, max_inactive_connection_lifetime=30, statement_cache_size=0)
     await pool.execute(SCHEMA)
     days.update({r["day"]: r["slots"] for r in await pool.fetch("SELECT day, slots FROM days")})
     banner = await pool.fetchval("SELECT value FROM meta WHERE key = 'banner'") or ""
+    outs.update({r["start"]: r["stop"] for r in await pool.fetch("SELECT start, stop FROM outages ORDER BY start")})
+    since = await pool.fetchval("SELECT value FROM meta WHERE key = 'power_since'")
+    power_since = datetime.fromisoformat(since) if since else None
+    # ponytail: після перезапуску бота попередній сигнал невідомий, тож відключення, що почалося тоді, рахуємо від старту.
+    # Писати кожен сигнал у базу не можна: Neon ніколи не засне й вичерпає безкоштовний ліміт.
+    last_beat = now()
     try:
         await backfill()
     except Exception as e:
@@ -374,6 +485,8 @@ async def main() -> None:
 
     app = web.Application()
     app.router.add_get("/", lambda _: web.Response(text="ok"))
+    if POWER_KEY:
+        app.router.add_post("/power", beat)
     secret = hashlib.sha256(TOKEN.encode()).hexdigest()
     SimpleRequestHandler(dp, bot, secret_token=secret).register(app, "/webhook")
     runner = web.AppRunner(app)
@@ -383,7 +496,7 @@ async def main() -> None:
     await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in (
         ("today", "Графік на сьогодні"), ("tomorrow", "Графік на завтра"), ("yesterday", "Графік за вчора"),
         ("week", "Тиждень на одній картинці"), ("remind", "Нагадування за 15 хв"), ("stop", "Вимкнути сповіщення"))])
-    loops = asyncio.gather(sync_loop(), remind_loop())
+    loops = asyncio.gather(sync_loop(), remind_loop(), power_loop())
     if PUBLIC_URL:
         await bot.set_webhook(f"{PUBLIC_URL}/webhook", secret_token=secret, allowed_updates=dp.resolve_used_update_types())
         await loops

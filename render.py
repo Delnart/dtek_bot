@@ -92,7 +92,9 @@ def arc(cx, cy, r, a, b, color, width, pad=0.0) -> str:
 
 
 def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", old: str | None = None,
-            now: datetime | None = None, state: tuple | None = None, warning: str = "") -> str:
+            now: datetime | None = None, state: tuple | None = None, warning: str = "",
+            fact: str = "", live: bool | None = None) -> str:
+    """fact — доба за датчиком (dtek.fact_day), live — чи є світло просто зараз; без датчика порожні."""
     dy = 64 if warning else 0
     cx, cy, r = 540, 606 + dy, 322
     b = header(title, human(day), queue)
@@ -113,6 +115,10 @@ def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", ol
     plus, minus = diff(old, slots) if old else ([], [])
     b += [arc(cx, cy, 276, s, e, ADDED, 14) for s, e in plus] + [arc(cx, cy, 276, s, e, REMOVED, 14) for s, e in minus]
 
+    if not plus and not minus:  # факт — тонке кільце всередині графіка
+        for ch, color in (("1", LIGHT), ("0", DARK)):
+            b += [arc(cx, cy, 276, s / 30, e / 30, color, 10) for s, e in spans(c == ch for c in fact)]
+
     if now:
         t = (now.hour * 60 + now.minute) / 4
         b.append(f'<g transform="rotate({t:.2f} {cx} {cy})"><rect x="{cx - 5}" y="{cy - 366}" width="10" height="92" rx="5" '
@@ -121,12 +127,15 @@ def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", ol
     b.append(house(cx - 135, cy - 178, 270, 204, 6, slots))
     if now and state:
         on, until = state
+        planned, on = on, on if live is None else live
         big = "Світло є" if on else "Світла немає"
         small = f"до {until:%H:%M}" if until else "до кінця доби"
         if until and until.date() != day:
             small += " завтра"
+        if on != planned:
+            small = "поза графіком"
         b += [text(cx, cy + 92, big, 50, weight=800, anchor="middle"), text(cx, cy + 142, small, 38, LIGHT if on else MUTED, anchor="middle"),
-              text(cx, cy + 186, f"за графіком, {now:%H:%M}", 26, MUTED, 500, "middle")]
+              text(cx, cy + 186, f"{'за графіком' if live is None else 'наживо'}, {now:%H:%M}", 26, MUTED, 500, "middle")]
     else:
         b += [text(cx, cy + 98, dur(lit), 52, weight=800, anchor="middle"), text(cx, cy + 146, "зі світлом", 34, MUTED, 500, "middle")]
 
@@ -169,7 +178,9 @@ def week_stats(days: dict[date, str], monday: date) -> dict:
             "vs_prev": sum(a.count("1") - b.count("1") for a, b in prev) if prev else None}
 
 
-def week_svg(days: dict[date, str], monday: date, today: date, queue: str, updated: str = "") -> str:
+def week_svg(days: dict[date, str], monday: date, today: date, queue: str, updated: str = "",
+             facts: dict[date, str] | None = None) -> str:
+    facts = facts or {}
     sunday = monday + timedelta(6)
     title = (f"{monday.day}–{sunday.day} {MONTHS[sunday.month - 1]}" if monday.month == sunday.month else
              f"{monday.day} {MONTHS[monday.month - 1]} – {sunday.day} {MONTHS[sunday.month - 1]}")
@@ -209,9 +220,13 @@ def week_svg(days: dict[date, str], monday: date, today: date, queue: str, updat
             b += [rect(x0, y, w, 48, "none", 10, f'stroke="{MUTED}" stroke-opacity=".35" stroke-width="2" stroke-dasharray="8 8"'),
                   text(x0 + w / 2, y + 33, "графіка ще немає" if d >= today else "немає даних", 24, MUTED, 500, "middle")]
             continue
+        fact = facts.get(d, "").strip()
         for ch in "10?":
             for a, e in spans(c == ch for c in s):
-                b.append(rect(x0 + w * a / 48 + 1, y, w * (e - a) / 48 - 2, 48, FILL[ch], 7))
+                b.append(rect(x0 + w * a / 48 + 1, y, w * (e - a) / 48 - 2, 30 if fact else 48, FILL[ch], 7))
+        for ch, color in (("1", LIGHT), ("0", DARK)) if fact else ():
+            for a, e in spans(c == ch for c in facts[d]):
+                b.append(rect(x0 + w * a / 1440 + 1, y + 35, max(2, w * (e - a) / 1440 - 2), 13, color, 4))
 
     st = week_stats(days, monday)
     y = 1132
@@ -224,7 +239,7 @@ def week_svg(days: dict[date, str], monday: date, today: date, queue: str, updat
               text(x + 22, y + 92, label, 21, MUTED, 500)]
     b += [rect(64, 1270, 22, 22, LIGHT, 6), text(96, 1290, "світло за графіком", 23, MUTED, 500),
           rect(350, 1270, 22, 22, "url(#off)", 6), text(382, 1290, "відключення", 23, MUTED, 500),
-          text(1016, 1290, "вікно = година", 23, MUTED, 500, "end")]
+          text(1016, 1290, "тонка смуга = факт" if any(f.strip() for f in facts.values()) else "вікно = година", 23, MUTED, 500, "end")]
     if any("?" in days.get(monday + timedelta(i), "") for i in range(7)):
         b += [rect(570, 1270, 22, 22, MAYBE, 6), text(602, 1290, "можливо", 23, MUTED, 500)]
     return page(1350, b + footer(1328, updated), monday.toordinal())

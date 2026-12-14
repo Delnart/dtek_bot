@@ -1,7 +1,7 @@
 """python test_dtek.py"""
 from datetime import date, datetime
 
-from dtek import (KYIV, banner_changes, clock, diff, dur, outages, parse_banner,
+from dtek import (KYIV, banner_changes, clock, diff, dur, fact_day, match, outages, parse_banner,
                   parse_days, ranges, status)
 
 # Розбір: 1797199200 = 14.12.2026 00:00 за Києвом
@@ -23,6 +23,15 @@ assert status(two, now(10, 5)) == (True, datetime(2026, 12, 14, 20, 0))
 assert status(two, now(23, 59)) == (False, datetime(2026, 12, 15, 3, 0))
 assert status({d: "1" * 48}, now(5, 0)) == (True, None)
 assert status({}, now(5, 0)) is None
+
+# Факт із датчика: невідоме до початку й після «зараз», відключення через північ і те, що триває
+outs = {now(8, 0): now(9, 30), now(22, 0): None}
+f = fact_day(d, outs, now(6, 0), now(23, 0))
+assert (f[359], f[360], f[479], f[480], f[569], f[570], f[1319], f[1320], f[1380]) == (" ", "1", "1", "0", "0", "1", "1", "0", " ")
+assert fact_day(date(2026, 12, 15), {now(22, 0): datetime(2026, 12, 15, 1, 0, tzinfo=KYIV)}, now(6, 0),
+                datetime(2026, 12, 15, 2, 0, tzinfo=KYIV)) == "0" * 60 + "1" * 60 + " " * 1320
+assert fact_day(d, {}, None, now(23, 0)).strip() == ""
+assert match("1" * 16 + "0" * 3 + "1" * 29, f) == (960, 1020) and clock(8.5 * 2 + 1 / 30) == "08:31"
 
 # Оголошення: справжні тексти з сайтів ДТЕК і варіанти скасування
 STAB = "За наказом НЕК Укренерго сьогодні діють стабілізаційні відключення електроенергії."
