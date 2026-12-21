@@ -33,6 +33,7 @@
 | `BOT_TOKEN` | токен від BotFather |
 | `DATABASE_URL` | рядок підключення Neon |
 | `QUEUE` | черга, наприклад `1.1` |
+| `ADMIN_ID` | ваш Telegram-id для команди `/users`; можна не задавати |
 
 4. Натисніть **Deploy Blueprint**.
 
@@ -69,6 +70,8 @@ Render Free засинає після 15 хв без запитів, тому б
 Різкі вимкнення шкодять SD-карті. Якщо Raspberry Pi більше нічого не робить, увімкніть після налаштування `sudo raspi-config` → **Performance Options** → **Overlay File System**: карта стане доступною лише для читання.
 
 ## Команди
+
+Для адміна: `/users` показує теги всіх підписників. Для інших команда не відповідає.
 
 `/now` (чи є світло зараз), `/today`, `/tomorrow`, `/yesterday`, `/week`, `/remind` (нагадування за 15 хв), `/stop`, `/start`
 

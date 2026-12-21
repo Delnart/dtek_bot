@@ -34,6 +34,8 @@ if not re.fullmatch(r"[1-6]\.[12]", QUEUE):
 DATABASE_URL = re.sub(r"channel_binding=\w+&?", "", os.environ["DATABASE_URL"]).rstrip("?&")
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL")  # Render задає сам; немає → локальний запуск
 
+ADMIN_ID = os.environ.get("ADMIN_ID", "").strip()  # Telegram-id того, кому доступна /users; порожньо → нікому
+
 # Публічне дзеркало сайту ДТЕК (MIT), оновлюється кожні ~5 хв. Сам сайт ботам закритий через robots.txt.
 REPO = "Baskerville42/outage-data-ua"
 RAW = f"https://raw.githubusercontent.com/{REPO}/%s/data/odesa.json"
@@ -502,6 +504,35 @@ async def toggle_remind(m: Message) -> None:
     on = await pool.fetchval("INSERT INTO subscribers (chat_id, remind) VALUES ($1, true) ON CONFLICT (chat_id) "
                              "DO UPDATE SET remind = NOT subscribers.remind RETURNING remind", m.chat.id)
     await m.answer("⏰ Нагадуватиму за 15 хв до вимкнення й увімкнення." if on else "Нагадування вимкнено.", reply_markup=KEYBOARD)
+
+
+async def who(chat: int) -> str:
+    """Тег та ім'я беремо в Telegram на льоту: у базі їх не зберігаємо, і вони не застарівають."""
+    try:
+        c = await bot.get_chat(chat)
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after + 1)
+        return await who(chat)
+    except Exception:
+        return f"<code>{chat}</code> (недоступний)"
+    name = html.escape(c.full_name or str(chat))
+    if c.username:
+        return f"@{c.username} – {name}"
+    return f'<a href="tg://user?id={chat}">{name}</a> (без тега)' if c.type == "private" else f"{name} (група)"
+
+
+# лише в особистому чаті, щоб список не потрапив у групу; для решти команди ніби немає
+@dp.message(Command("users"), F.chat.type == "private", lambda m: str(m.from_user.id) == ADMIN_ID)
+async def users(m: Message) -> None:
+    rows = await pool.fetch("SELECT chat_id, remind FROM subscribers ORDER BY chat_id")
+    parts = [f"👥 <b>Підписників: {len(rows)}</b>, з нагадуваннями ⏰: {sum(r['remind'] for r in rows)}\n"]
+    for n, r in enumerate(rows, 1):
+        line = f"\n{n}. {await who(r['chat_id'])}{' ⏰' if r['remind'] else ''}"
+        if len(parts[-1]) + len(line) > 4000:  # межа повідомлення Telegram — 4096
+            parts.append("")
+        parts[-1] += line
+    for p in parts:
+        await m.answer(p)
 
 
 # --- Запуск ---
