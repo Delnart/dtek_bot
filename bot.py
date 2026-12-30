@@ -8,6 +8,7 @@ import logging
 import os
 import re
 from datetime import UTC, date, datetime, time, timedelta
+from typing import NamedTuple
 
 import aiohttp
 import asyncpg
@@ -37,15 +38,16 @@ PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL")  # Render задає сам; 
 
 ADMIN_ID = os.environ.get("ADMIN_ID", "").strip()  # Telegram-id власника: /users і ручне керування світлом; порожньо → нікому
 
-# Публічне дзеркало сайту ДТЕК (MIT), оновлюється кожні ~5 хв. Сам сайт ботам закритий через robots.txt.
-REPO = "uapowerguardkit/outage-data-ua"
-RAW = f"https://raw.githubusercontent.com/{REPO}/%s/data/odesa.json"
-MIRROR_STATUS = f"https://raw.githubusercontent.com/{REPO}/main/STATUS.md"
-MIRROR_LIMIT = timedelta(minutes=20)  # зазвичай дзеркало відстає до 6 хв, і ще до 5 хв файл лежить у кеші GitHub
-# Коли дзеркало не бачить сайт ДТЕК, графік беремо тут: robots.txt дозволяє, сторінка важить 6 КБ
+# Публічні дзеркала сайту ДТЕК (MIT): кожне читає його раз на ~5 хв. Сам сайт ботам закритий через robots.txt.
+# Перше підтримує команда, друге публікує ті самі дані приблизно на хвилину раніше.
+MIRRORS = ("uapowerguardkit/outage-data-ua", "osinniy/outage-data-ua-clean")
+REFS = "https://github.com/%s.git/info/refs?service=git-upload-pack"
+RAW = "https://raw.githubusercontent.com/%s/%s/%s"
+MIRROR_LIMIT = timedelta(minutes=20)  # зазвичай дзеркало відстає до 6 хв
+# Коли жодне дзеркало не бачить сайт ДТЕК, графік беремо тут: robots.txt дозволяє, сторінка важить 6 КБ
 SPARE = "https://svitlo.live/podilsk"
-SPARE_EVERY = timedelta(minutes=5)
-POLL_SECONDS = 120
+SPARE_EVERY = timedelta(minutes=2)
+POLL_SECONDS = 60
 STALE = timedelta(hours=2)
 LEAD = timedelta(minutes=15)  # за скільки нагадувати; межі графіка кратні 30 хв
 
@@ -68,10 +70,19 @@ dp = Dispatcher()
 pool: asyncpg.Pool
 http: aiohttp.ClientSession
 
+
+class Mirror(NamedTuple):
+    sha: str
+    data: dict
+    read: datetime  # коли дзеркало востаннє прочитало сайт ДТЕК
+    update: datetime  # мітка часу самого ДТЕК
+
+
 # Усе для відповідей тримаємо в пам'яті, базу чіпаємо лише при змінах: так Neon спить і не з'їдає ліміт.
 days: dict[date, str] = {}
 banner = ""
 gone_at: datetime | None = None  # відколи на сайті немає оголошення, яке ми вважаємо чинним
+mirrors: dict[str, Mirror] = {}
 source = ""  # звідки й за який час графік: «ДТЕК, 29.12 16:44»
 synced: datetime | None = None  # коли джерело востаннє бачило сайт ДТЕК
 spare_at = datetime(2000, 1, 1, tzinfo=KYIV)
@@ -451,15 +462,20 @@ async def save(table: str, key, value: str) -> bool:
         f"WHERE {table}.{v} <> excluded.{v} RETURNING 1", key, value))
 
 
-async def mirror() -> tuple[dict, datetime]:
-    """Дані дзеркала і час, коли воно востаннє прочитало сайт ДТЕК."""
-    data = await get_json(RAW % "main")
-    try:  # lastUpdated міняється лише разом із графіком, тож за добу без змін здавався б застарілим
-        read = stamp(re.search(r"\(images/odesa/\) \| ([^|]+)\|", await get_text(MIRROR_STATUS))[1])
-    except Exception as e:
-        log.warning("стан дзеркала: %r", e)
-        read = None
-    return data, read or datetime.fromisoformat(data["lastUpdated"])
+async def read_mirror(repo: str) -> None:
+    """Оновлює mirrors[repo]. Після невдачі там лишаються попередні дані, і вони самі застаріють."""
+    # …/main/… GitHub кешує до 5 хв, а за номером коміту файл завжди свіжий
+    sha = re.search(r"([0-9a-f]{40}) HEAD", await get_text(REFS % repo))[1]
+    if repo in mirrors and mirrors[repo].sha == sha:
+        return
+    data = await get_json(RAW % (repo, sha, "data/odesa.json"))
+    read = datetime.fromisoformat(data["lastUpdated"])
+    if repo == MIRRORS[0]:  # тут lastUpdated міняється лише разом із графіком, а коли читали сайт, пише STATUS.md
+        try:
+            read = stamp(re.search(r"\(images/odesa/\) \| ([^|]+)\|", await get_text(RAW % (repo, sha, "STATUS.md")))[1]) or read
+        except Exception as e:
+            log.warning("STATUS.md: %r", e)
+    mirrors[repo] = Mirror(sha, data, read, stamp(data["fact"].get("update")) or read)
 
 
 async def check_banner(text: str) -> None:
@@ -481,15 +497,17 @@ async def check_banner(text: str) -> None:
 
 async def sync() -> None:
     global source, synced, spare_at
-    t, data, read = now(), None, None
-    try:
-        data, read = await mirror()
-        synced = max(synced or read, read)
-    except Exception as e:
-        log.warning("дзеркало: %r", e)
-    if data and t - read < MIRROR_LIMIT:
-        await check_banner((data.get("attention") or {}).get("text") or "")
-        found, label = parse_days(data, f"GPV{QUEUE}"), f"ДТЕК, {stamp(data['fact'].get('update')) or read.astimezone(KYIV):%d.%m %H:%M}"
+    t = now()
+    for repo, error in zip(MIRRORS, await asyncio.gather(*map(read_mirror, MIRRORS), return_exceptions=True)):
+        if error:
+            log.warning("%s: %r", repo, error)
+    synced = max([m.read for m in mirrors.values()] + [synced] * bool(synced), default=None)
+    fresh = [mirrors[r] for r in MIRRORS if r in mirrors and t - mirrors[r].read < MIRROR_LIMIT]
+    if fresh:
+        # Оголошення завжди з одного й того самого дзеркала, щоб різниця в пробілах не здавалася новиною
+        await check_banner((fresh[0].data.get("attention") or {}).get("text") or "")
+        best = max(fresh, key=lambda m: (m.update, m.read))
+        found, label = parse_days(best.data, f"GPV{QUEUE}"), f"ДТЕК, {best.update.astimezone(KYIV):%d.%m %H:%M}"
     elif t - spare_at >= SPARE_EVERY:
         spare_at = t
         # Мітки часу ДТЕК тут немає, тож «завтра світло всім» приймаємо пізніше, після 22:00 (див. pick)
@@ -519,18 +537,19 @@ async def watch_sources() -> None:
         silent = stale
         await bot.send_message(ADMIN_ID, "✅ Графік знову оновлюється." if not stale else
                                f"⚠️ <b>Графік не оновлюється</b>{f' з {when(synced, now())}' if synced else ''}.\n"
-                               "Мовчать обидва джерела: дзеркало ДТЕК і svitlo.live. Перевіряйте графік на сайті ДТЕК.")
+                               "Мовчать усі джерела: дзеркала ДТЕК і svitlo.live. Перевіряйте графік на сайті ДТЕК.")
 
 
 async def backfill() -> None:
-    """Дні, які бот пропустив, беремо з git-історії дзеркала: «вчора» й тиждень працюють одразу."""
+    """Дні, які бот пропустив, беремо з git-історії: «вчора» й тиждень працюють одразу."""
+    repo = MIRRORS[1]  # перше дзеркало щосуботи стирає свою історію
     for i in range(1, 8):
         day = now().date() - timedelta(i)
         if day in days:
             continue
         until = datetime.combine(day, time(23, 59), KYIV).astimezone(UTC)
-        commits = await get_json(f"https://api.github.com/repos/{REPO}/commits?path=data/odesa.json&per_page=1&until={until:%Y-%m-%dT%H:%M:%SZ}")
-        slots = parse_days(await get_json(RAW % commits[0]["sha"]), f"GPV{QUEUE}").get(day) if commits else None
+        commits = await get_json(f"https://api.github.com/repos/{repo}/commits?path=data/odesa.json&per_page=1&until={until:%Y-%m-%dT%H:%M:%SZ}")
+        slots = parse_days(await get_json(RAW % (repo, commits[0]["sha"], "data/odesa.json")), f"GPV{QUEUE}").get(day) if commits else None
         if not slots:
             return  # глибше історії немає
         await save("days", day, slots)
@@ -733,8 +752,8 @@ async def users(m: Message) -> None:
 # --- Запуск ---
 
 async def health(_: web.Request) -> web.Response:
-    """Ззовні видно, що бот живий і звідки бере графік."""
-    return web.Response(text=f"ok\nграфік: {source or 'ще немає'}")
+    """Ззовні видно, що бот живий, звідки бере графік і яка версія коду працює."""
+    return web.Response(text=f"ok\nграфік: {source or 'ще немає'}\nверсія: {os.environ.get('RENDER_GIT_COMMIT', 'локальна')[:8]}")
 
 
 async def main() -> None:

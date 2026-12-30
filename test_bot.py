@@ -155,33 +155,74 @@ async def banners():
 
 
 async def sources():
-    # 29.12: дзеркало востаннє бачило сайт о 20:05, а графік на 30.12 є лише на svitlo.live
+    team, copy = B.MIRRORS
     row = "".join(f'<td class="{c}">x</td>' for c in ["on"] * 17 + ["f5"] + ["off"] * 3 + ["on"] * 3)
     page = f'<table class="graph"><tr><td>30.12.2026</td></tr><tr><td>Черга 4.2</td>{row}</tr></table>'
-    status = "| [Одеська область](images/odesa/) | %s | 100 | 0 | ✅ Без змін |"
-    hours = {str(h): "yes" for h in range(1, 25)} | {"11": "no"}
-    mirror = {"lastUpdated": "2026-12-29T14:51:05Z", "attention": None,
-              "fact": {"update": "29.12.2026 16:44", "data": {"1798495200": {"GPV4.2": hours}}}}
-    asked = []
+    repos, asked = {}, []
+
+    def publish(name, sha, read, update, *off):  # off — номери годин без світла 29.12
+        hours = {str(h): "no" if h in off else "yes" for h in range(1, 25)}
+        repos[name] = sha * 40, read, {
+            # перше дзеркало міняє lastUpdated лише разом із графіком, друге — щоразу, як читає сайт
+            "lastUpdated": "2026-12-29T14:51:05Z" if name == team else B.stamp(read).isoformat(),
+            "attention": None, "fact": {"update": update, "data": {"1798495200": {"GPV4.2": hours}}}}
 
     async def get_text(url):
         asked.append(url)
         if url == B.SPARE:
             return page
-        return status % read if url == B.MIRROR_STATUS else B.json.dumps(mirror)
+        name = next(n for n in B.MIRRORS if n in url)
+        if name not in repos:
+            raise OSError("GitHub не відповідає")
+        sha, read, data = repos[name]
+        if "info/refs" in url:
+            return f"001e# service=git-upload-pack\n00000155{sha} HEAD\0multi_ack"
+        assert f"/{sha}/" in url, "файл треба брати за номером коміту: …/main/… лежить у кеші 5 хв"
+        return f"| [Одеська область](images/odesa/) | {read} | 100 | 0 | ✅ Без змін |" if url.endswith("STATUS.md") else B.json.dumps(data)
     B.get_text = get_text
     reset()
-    B.synced, read = None, "29.12.2026 20:05:53"
+    B.synced = None
+    # Відповідає лише основне дзеркало. Графік не змінювався 4 години, але воно живе, і дані не застарілі
+    publish(team, "a", "29.12.2026 20:05:53", "29.12.2026 16:44", 11)
+    at(T(20, 9, d=29))
+    await B.sync()
+    assert B.source == "ДТЕК, 29.12 16:44" and "10:00–11:00" in news()[0]
+    assert B.SPARE not in asked and not B.stale_note()
+    publish(copy, "a", "29.12.2026 20:06:11", "29.12.2026 16:44", 11)
     at(T(20, 10, d=29))
     await B.sync()
-    assert B.source == "ДТЕК, 29.12 16:44" and B.SPARE not in asked and "10:00–11:00" in news()[0]
-    assert not B.stale_note()  # графік не змінювався 4 години, але дзеркало живе
+    asked.clear()
+    at(T(20, 11, d=29))
+    await B.sync()
+    assert len(asked) == 2 and news() == []  # нових комітів немає, файли вдруге не качаємо
+
+    # Копія опублікувала новий графік першою, а основне дзеркало прочитало сайт пізніше, але ще зі старим
+    publish(copy, "b", "29.12.2026 20:12:10", "29.12.2026 20:11", 22, 23)
+    publish(team, "c", "29.12.2026 20:13:00", "29.12.2026 16:44", 11)
+    at(T(20, 13, d=29))
+    await B.sync()
+    out = news()
+    assert len(out) == 1 and "21:00–23:00" in out[0] and B.source == "ДТЕК, 29.12 20:11"
+    publish(team, "d", "29.12.2026 20:15:00", "29.12.2026 20:11", 22, 23)
+    at(T(20, 16, d=29))
+    await B.sync()
+    assert news() == []
+
+    # GitHub на мить не відповідає: чекаємо, а не стрибаємо на запасне джерело
+    kept = dict(repos)
+    repos.clear()
+    at(T(20, 18, d=29))
+    await B.sync()
+    assert news() == [] and B.SPARE not in asked
+    repos.update(kept)
+
+    # 29.12 після 20:05 дзеркала не бачили сайт, а графік на 30.12 був лише на svitlo.live
     at(T(2, 0, d=30))
     await B.sync()
     assert B.source == "svitlo.live, 30.12 02:00" and "17:30–21:00" in news()[0] and not B.stale_note()
-    at(T(2, 2, d=30))
+    at(T(2, 1, d=30))
     await B.sync()
-    assert asked.count(B.SPARE) == 1 and news() == []  # запасне джерело не смикаємо частіше за раз на 5 хв
+    assert asked.count(B.SPARE) == 1 and news() == []  # чужий сайт не смикаємо щохвилини
     # «Завтра світло всім» о 20:30 може бути порожньою заготовкою, а о 22:30 це вже графік
     page += f'<table class="graph"><tr><td>31.12.2026</td></tr><tr><td>Черга 4.2</td>{"<td class=\"on\">x</td>" * 24}</tr></table>'
     at(T(20, 30, d=30))
