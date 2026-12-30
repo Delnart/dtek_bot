@@ -65,7 +65,7 @@ def reset(outs=None, last_beat=None, muted=False):
     B.days.clear()
     B.days[D] = "1" * 26 + "0" * 8 + "1" * 14  # 13:00–17:00
     B.mirrors.clear()
-    B.spare_wanted, B.spare_got = False, T(0, d=1)
+    B.spare_wanted, B.spare_got, B.started, B.silent = False, T(0, d=1), T(0, d=1), False
     sent.clear()
 
 
@@ -268,6 +268,14 @@ async def relay():
     assert B.source == "svitlo.live, 30.12 02:00" and "збій" not in (await B.health(None)).text
     assert await beat(T(2, 1, d=30), boot=T(1)) == "ok"  # щойно отримали, ще раз не просимо
     assert await beat(T(2, 3, d=30), boot=T(1)) == "ok, schedule"
+    # 30.12 о 2:41 бот після перезапуску одразу поскаржився власнику, а графік отримав за кілька секунд
+    B.started, B.synced = T(2, 41, d=30), T(20, 6, d=29)
+    at(T(2, 42, d=30))
+    await B.watch_sources()
+    assert news() == []
+    at(T(2, 52, d=30))  # а якщо графіка так і немає, скаржиться
+    await B.watch_sources()
+    assert "Графік не оновлюється</b> з 29.12 20:06" in news()[0]
     B.spare_wanted = False  # дзеркала ожили
     assert await beat(T(2, 5, d=30), boot=T(1)) == "ok" and (await post(TODAY)).text == "not needed"
 

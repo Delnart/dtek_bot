@@ -566,6 +566,8 @@ async def sync() -> None:
 async def watch_sources() -> None:
     """Без нового графіка бот просто мовчить, і це схоже на «змін немає». Тож попереджаємо власника."""
     global silent
+    if now() - started < timedelta(minutes=10):
+        return  # щойно запустилися: Raspberry Pi передасть графік за хвилину-дві
     stale = now() - (synced or started) > STALE
     if ADMIN_ID and stale != silent:
         silent = stale
