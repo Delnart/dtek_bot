@@ -44,9 +44,11 @@ MIRRORS = ("uapowerguardkit/outage-data-ua", "osinniy/outage-data-ua-clean")
 REFS = "https://github.com/%s.git/info/refs?service=git-upload-pack"
 RAW = "https://raw.githubusercontent.com/%s/%s/%s"
 MIRROR_LIMIT = timedelta(minutes=20)  # зазвичай дзеркало відстає до 6 хв
-# Коли жодне дзеркало не бачить сайт ДТЕК, графік беремо тут: robots.txt дозволяє, сторінка важить 6 КБ
+# Коли жодне дзеркало не бачить сайт ДТЕК, графік беремо тут: robots.txt дозволяє, сторінка важить 6 КБ.
+# Серверу Render цей сайт не відповідає (30.12.2026), тож сторінку на прохання бота передає Raspberry Pi: svitlo.sh
 SPARE = "https://svitlo.live/podilsk"
 SPARE_EVERY = timedelta(minutes=2)
+DIRECT_EVERY = timedelta(minutes=10)  # як часто пробувати самому, коли Raspberry Pi мовчить
 POLL_SECONDS = 60
 STALE = timedelta(hours=2)
 LEAD = timedelta(minutes=15)  # за скільки нагадувати; межі графіка кратні 30 хв
@@ -85,7 +87,9 @@ gone_at: datetime | None = None  # відколи на сайті немає о�
 mirrors: dict[str, Mirror] = {}
 source = ""  # звідки й за який час графік: «ДТЕК, 29.12 16:44»
 synced: datetime | None = None  # коли джерело востаннє бачило сайт ДТЕК
-spare_at = datetime(2000, 1, 1, tzinfo=KYIV)
+spare_wanted = False  # дзеркала застаріли, потрібне запасне джерело
+spare_got = direct_at = datetime(2000, 1, 1, tzinfo=KYIV)  # коли отримали запасний графік і коли пробували взяти його самі
+trouble = ""  # останній збій джерел: його видно на сторінці сервісу
 silent = False  # чи знає власник, що джерела мовчать
 started = datetime.now(KYIV)
 file_ids: dict[str, str] = {}
@@ -330,11 +334,16 @@ async def announce_false_alarm(start: datetime) -> None:
 
 
 async def beat(r: web.Request) -> web.Response:
-    """Сигнал датчика. Аптайм відрізняє відключення (пристрій щойно завантажився) від паузи в інтернеті."""
+    """Сигнал датчика. Аптайм відрізняє відключення (пристрій щойно завантажився) від паузи в інтернеті.
+    Той самий пристрій на прохання бота («ok, schedule») надсилає сюди ж сторінку svitlo.live."""
     global power_since, last_beat
     false_alarm = False
     if not hmac.compare_digest(r.headers.get("Authorization", "").encode(), f"Bearer {POWER_KEY}".encode()):
         return web.Response(status=401, text="wrong key")
+    if r.content_type == "text/html":
+        if not spare_wanted:
+            return web.Response(text="not needed")
+        return web.Response(text="ok") if await apply_spare(await r.text()) else web.Response(status=422, text="no schedule")
     uptime = str((await r.post()).get("uptime", ""))
     if not re.fullmatch(r"[0-9]{1,9}", uptime):
         return web.Response(status=400, text="uptime?")
@@ -361,7 +370,7 @@ async def beat(r: web.Request) -> web.Response:
         await announce_false_alarm(start)
     elif start:
         await announce_power(True, start, boot)
-    return web.Response(text="ok")
+    return web.Response(text="ok, schedule" if spare_wanted and t - spare_got >= SPARE_EVERY else "ok")
 
 
 async def check_power() -> None:
@@ -495,38 +504,63 @@ async def check_banner(text: str) -> None:
             await announce_banner(new, gone_severe)
 
 
-async def sync() -> None:
-    global source, synced, spare_at
-    t = now()
-    for repo, error in zip(MIRRORS, await asyncio.gather(*map(read_mirror, MIRRORS), return_exceptions=True)):
-        if error:
-            log.warning("%s: %r", repo, error)
-    synced = max([m.read for m in mirrors.values()] + [synced] * bool(synced), default=None)
-    fresh = [mirrors[r] for r in MIRRORS if r in mirrors and t - mirrors[r].read < MIRROR_LIMIT]
-    if fresh:
-        # Оголошення завжди з одного й того самого дзеркала, щоб різниця в пробілах не здавалася новиною
-        await check_banner((fresh[0].data.get("attention") or {}).get("text") or "")
-        best = max(fresh, key=lambda m: (m.update, m.read))
-        found, label = parse_days(best.data, f"GPV{QUEUE}"), f"ДТЕК, {best.update.astimezone(KYIV):%d.%m %H:%M}"
-    elif t - spare_at >= SPARE_EVERY:
-        spare_at = t
-        # Мітки часу ДТЕК тут немає, тож «завтра світло всім» приймаємо пізніше, після 22:00 (див. pick)
-        found, label = pick(parse_spare(await get_text(SPARE)), QUEUE, t - timedelta(hours=2)), f"svitlo.live, {t:%d.%m %H:%M}"
-        if not found:
-            raise ValueError("на svitlo.live немає графіка черги")
-        synced = t
-    else:
-        return
-    source, changed = label, []
+def note(where: str, e: BaseException) -> None:
+    """Збій джерела — у журнал і на сторінку сервісу. Туди лише назва помилки: сторінка публічна."""
+    global trouble
+    trouble = f"{now():%d.%m %H:%M} {where}: {type(e).__name__} {getattr(e, 'status', '')}".strip()
+    log.warning("%s: %r", where, e)
+
+
+async def apply_days(found: dict[date, str], label: str) -> None:
+    global source
+    source, changed, today = label, [], now().date()
     for day, slots in sorted(found.items()):
         old = days.get(day)
         if old != slots:
-            fresh = await save("days", day, slots)
+            first = await save("days", day, slots)
             days[day] = slots
-            if fresh and day >= t.date():
+            if first and day >= today:
                 changed.append((day, old))
     for day, old in changed:
         await announce_day(day, old)
+
+
+async def apply_spare(page: str) -> bool:
+    """Графік зі сторінки svitlo.live. Мітки часу ДТЕК там немає, тож «завтра світло всім» приймаємо
+    пізніше, після 22:00 (див. pick)."""
+    global synced, spare_got, trouble
+    t = now()
+    found = pick(parse_spare(page), QUEUE, t - timedelta(hours=2))
+    if found:
+        synced, spare_got, trouble = t, t, ""
+        await apply_days(found, f"svitlo.live, {t:%d.%m %H:%M}")
+    return bool(found)
+
+
+async def sync() -> None:
+    global synced, spare_wanted, direct_at, trouble
+    t = now()
+    for repo, error in zip(MIRRORS, await asyncio.gather(*map(read_mirror, MIRRORS), return_exceptions=True)):
+        if error:
+            note(repo.split("/")[0], error)
+    synced = max([m.read for m in mirrors.values()] + [synced] * bool(synced), default=None)
+    fresh = [mirrors[r] for r in MIRRORS if r in mirrors and t - mirrors[r].read < MIRROR_LIMIT]
+    spare_wanted = not fresh
+    if fresh:
+        trouble = ""
+        # Оголошення завжди з одного й того самого дзеркала, щоб різниця в пробілах не здавалася новиною
+        await check_banner((fresh[0].data.get("attention") or {}).get("text") or "")
+        best = max(fresh, key=lambda m: (m.update, m.read))
+        await apply_days(parse_days(best.data, f"GPV{QUEUE}"), f"ДТЕК, {best.update.astimezone(KYIV):%d.%m %H:%M}")
+    elif t - spare_got >= 2 * SPARE_EVERY and t - direct_at >= DIRECT_EVERY:
+        direct_at = t
+        try:
+            page = await get_text(SPARE)
+        except Exception as e:
+            note("svitlo.live", e)
+            return
+        if not await apply_spare(page):
+            note("svitlo.live", ValueError("на сторінці немає графіка черги"))
 
 
 async def watch_sources() -> None:
@@ -752,8 +786,9 @@ async def users(m: Message) -> None:
 # --- Запуск ---
 
 async def health(_: web.Request) -> web.Response:
-    """Ззовні видно, що бот живий, звідки бере графік і яка версія коду працює."""
-    return web.Response(text=f"ok\nграфік: {source or 'ще немає'}\nверсія: {os.environ.get('RENDER_GIT_COMMIT', 'локальна')[:8]}")
+    """Ззовні видно, що бот живий, звідки бере графік, яка версія коду працює і що зламалося."""
+    lines = ["ok", f"графік: {source or 'ще немає'}", f"версія: {os.environ.get('RENDER_GIT_COMMIT', 'локальна')[:8]}"]
+    return web.Response(text="\n".join(lines + [f"збій: {trouble}"] * bool(trouble)))
 
 
 async def main() -> None:

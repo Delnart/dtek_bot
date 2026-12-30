@@ -26,8 +26,19 @@ async def send(chat, svg, caption, markup=None):
 
 
 class Request:
-    def __init__(self, uptime): self.headers, self.body = {"Authorization": "Bearer key"}, {"uptime": str(uptime)}
-    async def post(self): return self.body
+    def __init__(self, uptime=0, page=None, key="key"):
+        self.headers, self.uptime, self.page = {"Authorization": f"Bearer {key}"}, uptime, page
+        self.content_type = "text/html" if page is not None else "application/x-www-form-urlencoded"
+    async def post(self): return {"uptime": str(self.uptime)}
+    async def text(self): return self.page
+
+
+def spare_page(day, *cells):
+    row = "".join(f'<td class="{c}">x</td>' for c in cells)
+    return f'<table class="graph"><tr><td>{day}</td></tr><tr><td>Черга 4.2</td>{row}</tr></table>'
+
+
+TODAY = spare_page("30.12.2026", *["on"] * 17, "f5", *["off"] * 3, *["on"] * 3)  # 17:30–21:00
 
 
 async def message(chat, text, **kw):
@@ -53,12 +64,14 @@ def reset(outs=None, last_beat=None, muted=False):
     B.power_since, B.by_owner, B.last_beat = T(0, d=20), False, None if muted else last_beat
     B.days.clear()
     B.days[D] = "1" * 26 + "0" * 8 + "1" * 14  # 13:00–17:00
+    B.mirrors.clear()
+    B.spare_wanted, B.spare_got = False, T(0, d=1)
     sent.clear()
 
 
 async def beat(t, boot):
     at(t)
-    assert (await B.beat(Request(int((t - boot).total_seconds())))).text == "ok"
+    return (await B.beat(Request(int((t - boot).total_seconds())))).text
 
 
 async def reminders():
@@ -156,9 +169,7 @@ async def banners():
 
 async def sources():
     team, copy = B.MIRRORS
-    row = "".join(f'<td class="{c}">x</td>' for c in ["on"] * 17 + ["f5"] + ["off"] * 3 + ["on"] * 3)
-    page = f'<table class="graph"><tr><td>30.12.2026</td></tr><tr><td>Черга 4.2</td>{row}</tr></table>'
-    repos, asked = {}, []
+    page, repos, asked = TODAY, {}, []
 
     def publish(name, sha, read, update, *off):  # off — номери годин без світла 29.12
         hours = {str(h): "no" if h in off else "yes" for h in range(1, 25)}
@@ -224,7 +235,7 @@ async def sources():
     await B.sync()
     assert asked.count(B.SPARE) == 1 and news() == []  # чужий сайт не смикаємо щохвилини
     # «Завтра світло всім» о 20:30 може бути порожньою заготовкою, а о 22:30 це вже графік
-    page += f'<table class="graph"><tr><td>31.12.2026</td></tr><tr><td>Черга 4.2</td>{"<td class=\"on\">x</td>" * 24}</tr></table>'
+    page += spare_page("31.12.2026", *["on"] * 24)
     at(T(20, 30, d=30))
     await B.sync()
     assert news() == []
@@ -235,17 +246,34 @@ async def sources():
     page = "порожньо"
     for h in (0, 2, 3):
         at(T(h, 0, d=31))
-        try:
-            await B.sync()
-        except ValueError:
-            pass
+        await B.sync()
         await B.watch_sources()
     out = news()
     assert len(out) == 1 and "Графік не оновлюється" in out[0] and B.stale_note()
 
 
+async def relay():
+    """Серверу Render svitlo.live не відповідає: сторінку на прохання бота передає Raspberry Pi."""
+    async def refused(url):
+        raise OSError("403")
+    B.get_text = refused
+    reset(last_beat=T(1, 59, d=30))
+    at(T(2, 0, d=30))
+    await B.sync()
+    assert B.spare_wanted and news() == [] and "збій" in (await B.health(None)).text
+    assert await beat(T(2, 0, 5, d=30), boot=T(1)) == "ok, schedule"
+    post = lambda page, key="key": B.beat(Request(page=page, key=key))
+    assert (await post(TODAY, key="чужий")).status == 401 and (await post("<html>403</html>")).status == 422 and news() == []
+    assert (await post(TODAY)).text == "ok" and "17:30–21:00" in news()[0]
+    assert B.source == "svitlo.live, 30.12 02:00" and "збій" not in (await B.health(None)).text
+    assert await beat(T(2, 1, d=30), boot=T(1)) == "ok"  # щойно отримали, ще раз не просимо
+    assert await beat(T(2, 3, d=30), boot=T(1)) == "ok, schedule"
+    B.spare_wanted = False  # дзеркала ожили
+    assert await beat(T(2, 5, d=30), boot=T(1)) == "ok" and (await post(TODAY)).text == "not needed"
+
+
 async def main():
-    for test in (reminders, owner, sensor, banners, sources):
+    for test in (reminders, owner, sensor, banners, sources, relay):
         await test()
     print("ok")
 
