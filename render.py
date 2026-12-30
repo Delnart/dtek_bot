@@ -6,7 +6,7 @@ from pathlib import Path
 import font_manrope
 import resvg_py
 
-from dtek import MONTHS, WD, clock, diff, dur, human, outages, spans
+from dtek import MONTHS, WD, clock, diff, dur, human, next_day, outages, spans
 
 CITY = "Подільськ"
 FONTS = [str(Path(font_manrope.__file__).parent / "files" / f"Manrope-{w}.ttf")
@@ -57,9 +57,9 @@ def header(title: str, sub: str, queue: str) -> list[str]:
             text(910, 109, f"Черга {queue}", 32, anchor="middle")]
 
 
-def footer(y: int, updated: str) -> list[str]:
+def footer(y: int, source: str) -> list[str]:
     return [text(64, y, CITY, 26, MUTED, 500),
-            text(1016, y, f"ДТЕК, {updated}" if updated else "за графіком ДТЕК", 26, MUTED, 500, "end")]
+            text(1016, y, source or "за графіком ДТЕК", 26, MUTED, 500, "end")]
 
 
 def house(x, y, w, h, cols, slots: str | None) -> str:
@@ -118,7 +118,7 @@ def chips_height(n: int) -> int:
     return (min(n, 6) + 2) // 3 * 96 - 12
 
 
-def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", old: str | None = None,
+def day_svg(title: str, day: date, slots: str, queue: str, source: str = "", old: str | None = None,
             now: datetime | None = None, state: tuple | None = None, warning: str = "",
             fact: str = "", live: bool | None = None) -> str:
     """fact — доба за датчиком (dtek.fact_day), live — чи є світло просто зараз; без датчика порожні."""
@@ -131,9 +131,7 @@ def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", ol
     if now and state:
         on, until = state
         planned, on = on, on if live is None else live
-        small = f"до {until:%H:%M}" if until else "до кінця доби"
-        if until and until.date() != day:
-            small += " завтра"
+        small = f"до {until:%H:%M} {next_day(until, day)}".strip() if until else "до кінця доби"
         if on != planned:
             small = "поза графіком"
         b += [text(384, top + 92, "Світло є" if on else "Світла немає", 66, weight=800), text(386, top + 148, small, 42, LIGHT if on else MUTED),
@@ -171,13 +169,13 @@ def day_svg(title: str, day: date, slots: str, queue: str, updated: str = "", ol
         b.append(text(64, y + 54, head, 28))
         if since:
             b.append(text(1016, y + 54, f"датчик працює з {clock(since / 30)}", 23, MUTED, 500, "end"))
-        # останнє відключення, що триває, ще не має кінця
-        b += chips([(f"з {clock(s / 30)}" if live is False and e == known else f"{clock(s / 30)} – {clock(e / 30)}",
+        # останнє відключення, що триває, ще не має кінця, а початися могло ще вчора
+        b += chips([(("ще з учора" if s == 0 else f"з {clock(s / 30)}") if live is False and e == known else f"{clock(s / 30)} – {clock(e / 30)}",
                      dur((e - s) / 30), DARK) for s, e in real], y + 78,
                    f'fill-opacity="0" stroke="{MUTED}" stroke-opacity=".45" stroke-width="2"')
         y += 78 + chips_height(len(real)) if real else 60
     h = round(y + 92)
-    return page(h, b + footer(h - 32, updated), day.toordinal())
+    return page(h, b + footer(h - 32, source), day.toordinal())
 
 
 def week_stats(days: dict[date, str], monday: date) -> dict:
@@ -195,7 +193,7 @@ def week_stats(days: dict[date, str], monday: date) -> dict:
             "vs_prev": sum(a.count("1") - b.count("1") for a, b in prev) if prev else None}
 
 
-def week_svg(days: dict[date, str], monday: date, today: date, queue: str, updated: str = "",
+def week_svg(days: dict[date, str], monday: date, today: date, queue: str, source: str = "",
              facts: dict[date, str] | None = None) -> str:
     facts = facts or {}
     sunday = monday + timedelta(6)
@@ -259,7 +257,7 @@ def week_svg(days: dict[date, str], monday: date, today: date, queue: str, updat
           text(1016, 1290, "тонка смуга = факт" if any(f.strip() for f in facts.values()) else "вікно = година", 23, MUTED, 500, "end")]
     if any("?" in days.get(monday + timedelta(i), "") for i in range(7)):
         b += [rect(570, 1270, 22, 22, MAYBE, 6), text(602, 1290, "можливо", 23, MUTED, 500)]
-    return page(1350, b + footer(1328, updated), monday.toordinal())
+    return page(1350, b + footer(1328, source), monday.toordinal())
 
 
 def alert_svg(title: str, sub: str, kind: str, good: bool, queue: str) -> str:

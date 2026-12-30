@@ -16,13 +16,47 @@ MONTHS = ["січня", "лютого", "березня", "квітня", "тр�
           "серпня", "вересня", "жовтня", "листопада", "грудня"]
 
 
+# Те саме для svitlo.live, за класом клітинки. on/off/f4/f5 звірено із сайтом ДТЕК на всіх 12 чергах 30.12.2026
+CELLS = {"on": "11", "off": "00", "f4": "01", "f5": "10", "temp": "??", "f1": "0?", "f2": "?1", "f3": "0?"}
+
+
+def stamp(text: str | None) -> datetime | None:
+    """«29.12.2026 16:44» за Києвом."""
+    m = re.search(r"(\d\d)\.(\d\d)\.(\d{4}) (\d\d):(\d\d)", text or "")
+    return datetime(*(int(m[i]) for i in (3, 2, 1, 4, 5)), tzinfo=KYIV) if m else None
+
+
+def pick(table: dict[date, dict[str, str]], queue: str, known: datetime) -> dict[date, str]:
+    """{дата: 48 півгодин} однієї черги з {дата: {черга: півгодини}}. known — коли ДТЕК оновив дані.
+
+    Уночі на сайті з'являється порожня заготовка на завтра: в усіх черг світло весь день. Справжній графік
+    публікують після 20:00, тож «світло всім» зі старішою міткою означає, що графіка ще немає.
+    """
+    def blank(day: date) -> bool:
+        return (set(table[day].values()) == {"1" * 48}
+                and known < datetime(day.year, day.month, day.day, tzinfo=KYIV) - timedelta(hours=4))
+    return {day: queues[queue] for day, queues in table.items() if queue in queues and not blank(day)}
+
+
 def parse_days(payload: dict, queue: str) -> dict[date, str]:
-    """{дата: 48 півгодин} для черги. Порожній fact.data приходить від PHP як []."""
-    return {
-        datetime.fromtimestamp(int(ts), KYIV).date():
-            "".join(HALVES.get(queues[queue].get(str(h)), "??") for h in range(1, 25))
-        for ts, queues in ((payload.get("fact") or {}).get("data") or {}).items()
-    }
+    """Графік черги з JSON дзеркала. Порожній fact.data приходить від PHP як []."""
+    fact = payload.get("fact") or {}
+    table = {datetime.fromtimestamp(int(ts), KYIV).date():
+             {q: "".join(HALVES.get(hours.get(str(h)), "??") for h in range(1, 25)) for q, hours in queues.items()}
+             for ts, queues in (fact.get("data") or {}).items()}
+    return pick(table, queue, stamp(fact.get("update")) or datetime(9999, 1, 1, tzinfo=KYIV))
+
+
+def parse_spare(page: str) -> dict[date, dict[str, str]]:
+    """Таблиці зі сторінки svitlo.live: рядок із датою і рядок «Черга 4.2» з 24 клітинок."""
+    table: dict[date, dict[str, str]] = {}
+    for block in re.findall(r'<table class="graph">(.*?)</table>', page, re.S):
+        day = re.search(r"<td>(\d\d)\.(\d\d)\.(\d{4})</td>", block)
+        row = re.search(r"<td>Черга ([\d.]+)</td>(.*?)</tr>", block, re.S)
+        cells = re.findall(r'<td class="([^"]*)">', row[2]) if row else []
+        if day and len(cells) == 24 and all(c in CELLS for c in cells):  # noinfo: графіка ще немає
+            table.setdefault(date(*(int(day[i]) for i in (3, 2, 1))), {})[row[1]] = "".join(CELLS[c] for c in cells)
+    return table
 
 
 def spans(flags) -> list[tuple[int, int]]:
@@ -64,6 +98,11 @@ def ranges(sp) -> str:
 
 def human(d: date) -> str:
     return f"{WEEKDAYS[d.weekday()]}, {d.day} {MONTHS[d.month - 1]}"
+
+
+def next_day(x: datetime, day: date) -> str:
+    """«завтра », якщо x уже наступного дня. Північ наприкінці дня — ще «о 00:00», без «завтра»."""
+    return "завтра " if x.date() > day and (x.hour, x.minute) != (0, 0) else ""
 
 
 def status(days: dict[date, str], now: datetime) -> tuple[bool, datetime | None] | None:

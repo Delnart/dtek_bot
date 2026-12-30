@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import hmac
 import html
+import json
 import logging
 import os
 import re
@@ -20,8 +21,8 @@ from aiogram.webhook.aiohttp_server import SimpleRequestHandler
 from aiohttp import web
 
 import render
-from dtek import (KYIV, banner_changes, clock, diff, dur, fact_day, human, match, parse_banner, parse_days,
-                  ranges, spans, status)
+from dtek import (KYIV, banner_changes, clock, diff, dur, fact_day, human, match, next_day, parse_banner, parse_days,
+                  parse_spare, pick, ranges, spans, stamp, status)
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
 log = logging.getLogger("svitlo")
@@ -34,11 +35,16 @@ if not re.fullmatch(r"[1-6]\.[12]", QUEUE):
 DATABASE_URL = re.sub(r"channel_binding=\w+&?", "", os.environ["DATABASE_URL"]).rstrip("?&")
 PUBLIC_URL = os.environ.get("RENDER_EXTERNAL_URL")  # Render задає сам; немає → локальний запуск
 
-ADMIN_ID = os.environ.get("ADMIN_ID", "").strip()  # Telegram-id того, кому доступна /users; порожньо → нікому
+ADMIN_ID = os.environ.get("ADMIN_ID", "").strip()  # Telegram-id власника: /users і ручне керування світлом; порожньо → нікому
 
 # Публічне дзеркало сайту ДТЕК (MIT), оновлюється кожні ~5 хв. Сам сайт ботам закритий через robots.txt.
-REPO = "Baskerville42/outage-data-ua"
+REPO = "uapowerguardkit/outage-data-ua"
 RAW = f"https://raw.githubusercontent.com/{REPO}/%s/data/odesa.json"
+MIRROR_STATUS = f"https://raw.githubusercontent.com/{REPO}/main/STATUS.md"
+MIRROR_LIMIT = timedelta(minutes=20)  # зазвичай дзеркало відстає до 6 хв, і ще до 5 хв файл лежить у кеші GitHub
+# Коли дзеркало не бачить сайт ДТЕК, графік беремо тут: robots.txt дозволяє, сторінка важить 6 КБ
+SPARE = "https://svitlo.live/podilsk"
+SPARE_EVERY = timedelta(minutes=5)
 POLL_SECONDS = 120
 STALE = timedelta(hours=2)
 LEAD = timedelta(minutes=15)  # за скільки нагадувати; межі графіка кратні 30 хв
@@ -54,6 +60,7 @@ CREATE TABLE IF NOT EXISTS subscribers (chat_id bigint PRIMARY KEY, remind boole
 CREATE TABLE IF NOT EXISTS days (day date PRIMARY KEY, slots text NOT NULL);
 CREATE TABLE IF NOT EXISTS meta (key text PRIMARY KEY, value text NOT NULL);
 CREATE TABLE IF NOT EXISTS outages (start timestamptz PRIMARY KEY, stop timestamptz);
+ALTER TABLE outages ADD COLUMN IF NOT EXISTS manual boolean NOT NULL DEFAULT false;
 """
 
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode="HTML"))
@@ -64,20 +71,24 @@ http: aiohttp.ClientSession
 # Усе для відповідей тримаємо в пам'яті, базу чіпаємо лише при змінах: так Neon спить і не з'їдає ліміт.
 days: dict[date, str] = {}
 banner = ""
-banner_gone = False
-updated = ""
-synced: datetime | None = None
+gone_at: datetime | None = None  # відколи на сайті немає оголошення, яке ми вважаємо чинним
+source = ""  # звідки й за який час графік: «ДТЕК, 29.12 16:44»
+synced: datetime | None = None  # коли джерело востаннє бачило сайт ДТЕК
+spare_at = datetime(2000, 1, 1, tzinfo=KYIV)
+silent = False  # чи знає власник, що джерела мовчать
+started = datetime.now(KYIV)
 file_ids: dict[str, str] = {}
 outs: dict[datetime, datetime | None] = {}  # фактичні відключення; None — світла немає досі
-power_since: datetime | None = None  # відколи працює датчик
-last_beat: datetime
+power_since: datetime | None = None  # відколи знаємо, чи є світло
+last_beat: datetime | None = None  # None: світло увімкнув власник, а датчик відтоді ще не озивався
+by_owner = False  # нинішнє відключення вказав власник, і датчик не може назвати його хибним
+power_lock = asyncio.Lock()  # стан світла міняють датчик, таймер і власник
 
-KEYBOARD = ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, keyboard=[
-    [KeyboardButton(text="⚡ Світло зараз")],
-    [KeyboardButton(text="💡 Сьогодні"), KeyboardButton(text="🌅 Завтра")],
-    [KeyboardButton(text="🕰 Учора"), KeyboardButton(text="📊 Тиждень")],
-    [KeyboardButton(text="⏰ Нагадування")],
-])
+OFF, ON = "🔴 Світло зникло", "🟢 Світло з'явилось"
+ROWS = [["⚡ Світло зараз"], ["💡 Сьогодні", "🌅 Завтра"], ["🕰 Учора", "📊 Тиждень"], ["⏰ Нагадування"]]
+KEYBOARD, OWNER_KEYBOARD = (
+    ReplyKeyboardMarkup(resize_keyboard=True, is_persistent=True, keyboard=[[KeyboardButton(text=x) for x in row] for row in rows])
+    for rows in (ROWS, [[OFF, ON], *ROWS]))
 
 
 def now() -> datetime:
@@ -88,15 +99,21 @@ def dark_since() -> datetime | None:
     return next((a for a, b in outs.items() if b is None), None)
 
 
+def keyboard(chat: int) -> ReplyKeyboardMarkup:
+    return OWNER_KEYBOARD if str(chat) == ADMIN_ID else KEYBOARD
+
+
 def fact(day: date) -> str:
     return fact_day(day, outs, power_since, now())
 
 
 # --- Тексти й картки ---
 
+SEVERE = ("emergency", "special", "accident")
+
+
 def warning() -> str:
-    n = next((n for n in parse_banner(banner)
-              if n.local and not n.cancelled and n.kind in ("emergency", "special", "accident")), None)
+    n = next((n for n in parse_banner(banner) if n.local and not n.cancelled and n.kind in SEVERE), None)
     return f"Діють {n.title.lower()}: графік може не діяти" if n else ""
 
 
@@ -112,11 +129,22 @@ def describe(slots: str) -> str:
     return "\n".join(x for x in lines if x) + f"\n💡 Зі світлом: {dur(slots.count('1'))}" if off or maybe else "🎉 Відключень немає весь день"
 
 
-def next_switch(state: tuple, t: datetime) -> str:
-    """«вимкнуть о 20:30, через 2 год» за результатом status(), коли state[1] відоме."""
-    when = "" if state[1].date() == t.date() else "завтра "
-    left = dur((state[1].replace(tzinfo=KYIV) - t).total_seconds() / 1800)
-    return f"{'вимкнуть' if state[0] else 'увімкнуть'} {when}о {state[1]:%H:%M}, через {left}"
+def when(x: datetime, t: datetime) -> str:
+    """«17:31» або «16.12 17:31», якщо це не сьогодні."""
+    x = x.astimezone(KYIV)
+    return f"{x:%H:%M}" if x.date() == t.date() else f"{x:%d.%m %H:%M}"
+
+
+def outlook(plan: tuple, t: datetime, live: bool | None) -> str:
+    """Що далі за графіком. «Увімкнуть о 17:00» не має сенсу, коли світло вже є, тож зважаємо на live."""
+    planned, until = plan
+    if live is None or live == planned:
+        if not until:
+            return ""
+        left = dur((until.replace(tzinfo=KYIV) - t).total_seconds() / 1800)
+        return f"{'🔌 Вимкнуть' if planned else '🔆 Увімкнуть'} {next_day(until, t.date())}о {until:%H:%M}, через {left}"
+    end = f"до {until:%H:%M} {next_day(until, t.date())}".strip() if until else "до кінця доби"
+    return f"📅 За графіком {'світло мало б бути' if planned else 'світла не мало б бути'} {end}"
 
 
 def now_card() -> tuple[str, str]:
@@ -128,22 +156,21 @@ def now_card() -> tuple[str, str]:
     text = [f"{'🟢' if on else '🔴'} <b>{title}</b>"]
     if power_since:
         seen = [b for b in outs.values() if b]
-        since = (start or max(seen, default=power_since)).astimezone(KYIV)
-        sub = f"уже {dur((t - since).total_seconds() / 1800)}"
-        at = f"{since:%H:%M}" if since.date() == t.date() else f"{since:%d.%m %H:%M}"
-        text[0] += f", {sub}" + (f" (з {at})" if start or seen else f" (датчик працює з {at})")
+        since = start or max(seen, default=power_since)
+        hours = (t - since) // timedelta(hours=1)
+        sub = f"уже {f'{hours // 24} дн {hours % 24} год' if hours >= 48 else dur((t - since).total_seconds() / 1800)}"
+        text[0] += f", {sub} ({'' if start or seen else 'датчик працює '}з {when(since, t)})"
         # датчик шле сигнал щохвилини; сповіщення прийде лише після SILENCE, а тут чесно кажемо одразу
-        if on and t - last_beat > timedelta(minutes=2, seconds=30):
+        if on and not last_beat:
+            text.append("ℹ️ Так повідомив власник, датчик ще не озвався.")
+        elif on and t - last_beat > timedelta(minutes=2, seconds=30):
             sub = f"датчик мовчить {dur((t - last_beat).total_seconds() / 1800)}"
             text.append(f"⚠️ {sub.capitalize()}: світло могло щойно зникнути або немає інтернету.")
     else:
         sub = "за графіком"
         text[0] += " за графіком"
-    if plan:
-        if plan[0] != on:
-            text.append(f"За графіком {'світло мало б бути' if plan[0] else 'світла не мало б бути'}.")
-        if plan[1]:
-            text.append(f"\n📅 Далі за графіком: {next_switch(plan, t)}")
+    if plan and (ahead := outlook(plan, t, on)):
+        text.append(f"\n{ahead}")
     if warn := warning():
         text.append(f"\n🚨 {warn}")
     return render.alert_svg(title, sub, "off", on, QUEUE), "\n".join(text) + stale_note()
@@ -163,11 +190,11 @@ def day_card(day: date, head: str = "", old: str | None = None) -> tuple[str, st
         text += ["Уточнили можливі відключення"] if not plus and not minus else []
         text.append("")
     text.append(describe(days[day]))
-    if state and state[1]:
-        text.append(f"\n{'🔌' if state[0] else '🔆'} {next_switch(state, t).capitalize()}")
     live = not dark_since() if is_today and power_since else None
     if live is not None:
-        text.append("\n🟢 Зараз світло є" if live else f"\n🔴 Зараз світла немає, з {dark_since().astimezone(KYIV):%H:%M}")
+        text.append("\n🟢 Зараз світло є" if live else f"\n🔴 Зараз світла немає, з {when(dark_since(), t)}")
+    if state and (ahead := outlook(state, t, live)):
+        text.append(ahead if live is not None else f"\n{ahead}")
     real = fact(day) if not old else ""
     if off := spans(c == "0" for c in real):
         text.append(f"📡 Насправді не було: {ranges((a / 30, b / 30) for a, b in off)}")
@@ -175,7 +202,7 @@ def day_card(day: date, head: str = "", old: str | None = None) -> tuple[str, st
         text.append("Тонка смуга під графіком показує, як було насправді.")
     if warn:
         text.append(f"\n🚨 {warn}")
-    svg = render.day_svg("Новий графік" if old else name, day, days[day], QUEUE, updated[:5] + updated[10:] if day >= today else "",
+    svg = render.day_svg("Новий графік" if old else name, day, days[day], QUEUE, source if day >= today else "",
                          old, t if is_today else None, state, warn, real, live)
     return svg, "\n".join(text) + stale_note()
 
@@ -201,13 +228,13 @@ def week_card(back: int) -> tuple[str, str, InlineKeyboardMarkup | None]:
         text.append("Даних за цей тиждень немає.")
     older = any(monday - timedelta(i) in days for i in range(1, 8))
     markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="◀️ Тиждень раніше", callback_data=f"week:{back + 1}")]])
-    return render.week_svg(days, monday, today, QUEUE, updated[:5] + updated[10:] if not back else "", facts), "\n".join(text), markup if older else None
+    return render.week_svg(days, monday, today, QUEUE, source if not back else "", facts), "\n".join(text), markup if older else None
 
 
-async def send(chat: int, svg: str, caption: str, markup=KEYBOARD) -> None:
+async def send(chat: int, svg: str, caption: str, markup=None) -> None:
     key = hashlib.sha1(svg.encode()).hexdigest()
     photo = file_ids.get(key) or BufferedInputFile(await asyncio.to_thread(render.png, svg), "svitlo.png")
-    msg = await bot.send_photo(chat, photo, caption=caption, reply_markup=markup)
+    msg = await bot.send_photo(chat, photo, caption=caption, reply_markup=markup or keyboard(chat))
     if len(file_ids) > 500:
         file_ids.clear()
     file_ids[key] = msg.photo[-1].file_id  # решті підписників картинку не завантажуємо вдруге
@@ -250,7 +277,7 @@ async def announce_banner(new: list, gone: list) -> None:
             text.append("\nПодільськ у повідомленні не згадано.")
         good = top.cancelled
         # повернення від екстрених до звичайних графіків — головна новина такого повідомлення
-        text += [f"\n✅ Більше не діють: {n.title.lower()}" for n in gone if n.kind in ("emergency", "special", "accident")]
+        text += [f"\n✅ Більше не діють: {n.title.lower()}" for n in gone]
     else:
         top, good = gone[0], True
         title = f"{top.title}: оголошення знято"
@@ -260,65 +287,139 @@ async def announce_banner(new: list, gone: list) -> None:
 
 
 async def announce_power(on: bool, start: datetime, stop: datetime | None = None) -> None:
-    a = start.astimezone(KYIV)
-    plan = status(days, now())
+    a, t = start.astimezone(KYIV), now()
+    planned, until = status(days, t) or (None, None)
+    at = f"{next_day(until, t.date())}о {until:%H:%M}" if until else ""
     if on:
         gone = dur((stop - start).total_seconds() / 1800)
         title, sub = "Світло є!", f"не було {gone}"
         text = f"🟢 <b>Світло є!</b>\nНе було {gone}: з {a:%H:%M} до {stop.astimezone(KYIV):%H:%M}."
-        if plan and plan[0] and plan[1]:
-            text += f"\nЗа графіком вимкнуть о {plan[1]:%H:%M}."
+        if until:
+            text += f"\nЗа графіком {'вимкнуть' if planned else 'мали дати'} {at}."
     else:
-        title, sub = "Світло зникло", f"близько {a:%H:%M}"
-        text = f"🔴 <b>Світло зникло</b> близько {a:%H:%M}."
-        if plan and plan[0]:
-            text += "\nЗа графіком воно мало б бути."
-        elif plan and plan[1]:
-            text += f"\nЗа графіком увімкнуть о {plan[1]:%H:%M}."
+        early = planned and until and until.replace(tzinfo=KYIV) - t < timedelta(minutes=45)
+        # тиша датчика поза графіком — це або аварія, або збій інтернету, і знає це лише власник
+        doubt = planned and not early and not by_owner
+        title, sub = "Світло зникло", f"{'о' if by_owner else 'близько'} {a:%H:%M}"
+        text = f"🔴 <b>{'Схоже, світло зникло' if doubt else title}</b> {sub}."
+        if doubt:
+            text += "\nЗа графіком воно мало б бути, тож це може бути й збій інтернету."
+        elif planned is not None and (until or planned):
+            text += f"\nЗа графіком {'мали вимкнути ' + at if early else 'воно мало б бути' if planned else 'увімкнуть ' + at}."
     svg = render.alert_svg(title, sub, "off", on, QUEUE)
     await broadcast(lambda chat: send(chat, svg, text))
 
 
-# --- Датчик світла ---
+# --- Стан світла: датчик, таймер тиші й власник ---
+
+async def announce_false_alarm(start: datetime) -> None:
+    reason = "Світло не зникало." if by_owner else f"З {when(start, now())} не було інтернету, а світло не зникало."
+    text = f"🟢 <b>Хибна тривога.</b> {reason}"
+    await broadcast(lambda chat: bot.send_message(chat, text))
+
 
 async def beat(r: web.Request) -> web.Response:
     """Сигнал датчика. Аптайм відрізняє відключення (пристрій щойно завантажився) від паузи в інтернеті."""
     global power_since, last_beat
+    false_alarm = False
     if not hmac.compare_digest(r.headers.get("Authorization", "").encode(), f"Bearer {POWER_KEY}".encode()):
         return web.Response(status=401, text="wrong key")
     uptime = str((await r.post()).get("uptime", ""))
     if not re.fullmatch(r"[0-9]{1,9}", uptime):
         return web.Response(status=400, text="uptime?")
     t = now()
-    boot, start = t - timedelta(seconds=int(uptime)), dark_since()
-    if not power_since:
-        await save("meta", "power_since", t.isoformat())
-        power_since = t
-    if start and boot > start:
-        await pool.execute("UPDATE outages SET stop = $2 WHERE start = $1", start, boot)
-        outs[start] = boot
+    boot = t - timedelta(seconds=int(uptime))
+    async with power_lock:
+        start = dark_since()
+        if not power_since:
+            await save("meta", "power_since", t.isoformat())
+            power_since = t
+        if start and boot > start:
+            await pool.execute("UPDATE outages SET stop = $2 WHERE start = $1", start, boot)
+            outs[start] = boot
+        elif start and not by_owner:
+            await pool.execute("DELETE FROM outages WHERE start = $1", start)
+            del outs[start]
+            false_alarm = True
+        else:
+            start = None  # новин немає; відключення, яке вказав власник, датчик без перезавантаження не скасовує
+        if not last_beat:
+            await save("meta", "muted", "")
+        last_beat = t
+    if false_alarm:
+        await announce_false_alarm(start)
     elif start:
-        await pool.execute("DELETE FROM outages WHERE start = $1", start)
-        del outs[start]
-    last_beat = t
-    if start and boot > start:
         await announce_power(True, start, boot)
-    elif start:
-        await broadcast(lambda chat: bot.send_message(
-            chat, f"🟢 <b>Хибна тривога.</b> З {start.astimezone(KYIV):%H:%M} не було інтернету, а світло не зникало."))
     return web.Response(text="ok")
 
 
 async def check_power() -> None:
-    if not power_since or dark_since():
-        return
-    back = max((b for b in outs.values() if b), default=None)
-    limit = SILENCE_AFTER_RETURN if back and last_beat - back < AFTER_RETURN else SILENCE
-    if now() - last_beat > limit:
+    global by_owner
+    async with power_lock:
+        if not power_since or dark_since() or not last_beat:
+            return
+        back = max((b for b in outs.values() if b), default=None)
+        if now() - last_beat <= (SILENCE_AFTER_RETURN if back and last_beat - back < AFTER_RETURN else SILENCE):
+            return
         start = last_beat
         await pool.execute("INSERT INTO outages (start) VALUES ($1) ON CONFLICT DO NOTHING", start)
-        outs[start] = None
-        await announce_power(False, start)
+        outs[start], by_owner = None, False
+    await announce_power(False, start)
+
+
+async def owner_says(on: bool, at: datetime, exact: bool = True, never: bool = False) -> str:
+    """Слово власника важливіше за датчик. exact=False — «щойно»; never — світло взагалі не зникало.
+    Нову подію бачать усі, виправлення часу — лише власник. Повертає відповідь власнику."""
+    global power_since, last_beat, by_owner
+    t = now()
+    async with power_lock:
+        start, last = dark_since(), max(outs, default=None)
+        if on and start:
+            if not never and at <= start:
+                return f"Не вийшло: світло зникло о {when(start, t)}, а це пізніше. Якщо воно взагалі не зникало, виберіть «Не зникало»."
+            if never:
+                await pool.execute("DELETE FROM outages WHERE start = $1", start)
+                del outs[start]
+            else:
+                await pool.execute("UPDATE outages SET stop = $2 WHERE start = $1", start, at)
+                outs[start] = at
+            # Датчик може ще мовчати (роутер, Wi-Fi), тож до його наступного сигналу тиша нічого не означає
+            await save("meta", "muted", "1")
+            last_beat = None
+        elif on:
+            if not last:
+                return "Світло є, відключень ще не було."
+            if not exact:
+                return f"Бот це вже знає: світло є з {when(outs[last], t)}."
+            if at <= last:
+                return f"Не вийшло: о {when(last, t)} світло тільки зникло."
+            await pool.execute("UPDATE outages SET stop = $2 WHERE start = $1", last, at)
+            outs[last] = at
+            return f"Виправлено: світло є з {when(at, t)}. Нового сповіщення не було."
+        else:
+            before = max((b for a, b in outs.items() if b), default=None)
+            if before and at < before:
+                return f"Не вийшло: до {when(before, t)} світла й так не було."
+            if start and not exact:
+                await pool.execute("UPDATE outages SET manual = true WHERE start = $1", start)
+                by_owner = True
+                return f"Бот це вже знає: світла немає з {when(start, t)}."
+            if start:
+                await pool.execute("UPDATE outages SET start = $2, manual = true WHERE start = $1", start, at)
+                del outs[start]
+                outs[at], by_owner = None, True
+                return f"Виправлено: світла немає з {when(at, t)}. Нового сповіщення не було."
+            await pool.execute("INSERT INTO outages (start, manual) VALUES ($1, true)", at)
+            outs[at], by_owner = None, True
+            if not power_since:  # датчика немає: облік починається з першого слова власника
+                await save("meta", "power_since", at.isoformat())
+                await save("meta", "muted", "1")
+                power_since, last_beat = at, None
+    if never:
+        await announce_false_alarm(start)
+    else:
+        await announce_power(on, start or at, at)
+    return f"Готово, сповіщення надіслано: {'світло не зникало' if never else f'світло є з {when(at, t)}' if on else f'світла немає з {when(at, t)}'}."
 
 
 async def power_loop() -> None:
@@ -332,10 +433,14 @@ async def power_loop() -> None:
 
 # --- Дані ---
 
-async def get_json(url: str):
+async def get_text(url: str) -> str:
     async with http.get(url, timeout=aiohttp.ClientTimeout(total=30)) as r:
         r.raise_for_status()
-        return await r.json(content_type=None)
+        return await r.text()
+
+
+async def get_json(url: str):
+    return json.loads(await get_text(url))
 
 
 async def save(table: str, key, value: str) -> bool:
@@ -346,32 +451,75 @@ async def save(table: str, key, value: str) -> bool:
         f"WHERE {table}.{v} <> excluded.{v} RETURNING 1", key, value))
 
 
-async def sync() -> None:
-    global updated, synced, banner, banner_gone
+async def mirror() -> tuple[dict, datetime]:
+    """Дані дзеркала і час, коли воно востаннє прочитало сайт ДТЕК."""
     data = await get_json(RAW % "main")
-    updated, synced = data["fact"].get("update") or "", datetime.fromisoformat(data["lastUpdated"])
-    changed = []
-    for day, slots in sorted(parse_days(data, f"GPV{QUEUE}").items()):
+    try:  # lastUpdated міняється лише разом із графіком, тож за добу без змін здавався б застарілим
+        read = stamp(re.search(r"\(images/odesa/\) \| ([^|]+)\|", await get_text(MIRROR_STATUS))[1])
+    except Exception as e:
+        log.warning("стан дзеркала: %r", e)
+        read = None
+    return data, read or datetime.fromisoformat(data["lastUpdated"])
+
+
+async def check_banner(text: str) -> None:
+    global banner, gone_at
+    new, gone = banner_changes(banner, text)
+    gone_severe = [n for n in gone if n.kind in SEVERE]
+    if gone and not new:
+        # Оголошення часто зникає на годину-другу й повертається. Кінець екстрених перечікуємо годину,
+        # а зникнення звичайних не новина взагалі: відключення за графіком тривають і без нього
+        gone_at = gone_at or now()
+        if now() - gone_at < timedelta(hours=1 if gone_severe else 12):
+            return
+    gone_at = None
+    if text != banner:
+        fresh, banner = await save("meta", "banner", text), text
+        if fresh and (new or gone_severe):
+            await announce_banner(new, gone_severe)
+
+
+async def sync() -> None:
+    global source, synced, spare_at
+    t, data, read = now(), None, None
+    try:
+        data, read = await mirror()
+        synced = max(synced or read, read)
+    except Exception as e:
+        log.warning("дзеркало: %r", e)
+    if data and t - read < MIRROR_LIMIT:
+        await check_banner((data.get("attention") or {}).get("text") or "")
+        found, label = parse_days(data, f"GPV{QUEUE}"), f"ДТЕК, {stamp(data['fact'].get('update')) or read.astimezone(KYIV):%d.%m %H:%M}"
+    elif t - spare_at >= SPARE_EVERY:
+        spare_at = t
+        # Мітки часу ДТЕК тут немає, тож «завтра світло всім» приймаємо пізніше, після 22:00 (див. pick)
+        found, label = pick(parse_spare(await get_text(SPARE)), QUEUE, t - timedelta(hours=2)), f"svitlo.live, {t:%d.%m %H:%M}"
+        if not found:
+            raise ValueError("на svitlo.live немає графіка черги")
+        synced = t
+    else:
+        return
+    source, changed = label, []
+    for day, slots in sorted(found.items()):
         old = days.get(day)
         if old != slots:
             fresh = await save("days", day, slots)
             days[day] = slots
-            if fresh and day >= now().date():
+            if fresh and day >= t.date():
                 changed.append((day, old))
-
-    # Спершу тип відключень: екстрені важливіші за новий графік
-    text = (data.get("attention") or {}).get("text") or ""
-    if text != banner:
-        if not text and not banner_gone:
-            banner_gone = True  # зникнення підтверджуємо наступним опитуванням
-        else:
-            fresh, old_text = await save("meta", "banner", text), banner
-            banner, banner_gone = text, False
-            new, gone = banner_changes(old_text, text)
-            if fresh and (new or gone):
-                await announce_banner(new, gone)
     for day, old in changed:
         await announce_day(day, old)
+
+
+async def watch_sources() -> None:
+    """Без нового графіка бот просто мовчить, і це схоже на «змін немає». Тож попереджаємо власника."""
+    global silent
+    stale = now() - (synced or started) > STALE
+    if ADMIN_ID and stale != silent:
+        silent = stale
+        await bot.send_message(ADMIN_ID, "✅ Графік знову оновлюється." if not stale else
+                               f"⚠️ <b>Графік не оновлюється</b>{f' з {when(synced, now())}' if synced else ''}.\n"
+                               "Мовчать обидва джерела: дзеркало ДТЕК і svitlo.live. Перевіряйте графік на сайті ДТЕК.")
 
 
 async def backfill() -> None:
@@ -392,10 +540,11 @@ async def backfill() -> None:
 
 async def sync_loop() -> None:
     while True:
-        try:
-            await sync()
-        except Exception:
-            log.exception("оновлення не вдалося")
+        for step in (sync, watch_sources):
+            try:
+                await step()
+            except Exception:
+                log.exception("оновлення не вдалося")
         if PUBLIC_URL:  # Render Free засинає після 15 хв без вхідних запитів
             try:
                 async with http.get(PUBLIC_URL, timeout=aiohttp.ClientTimeout(total=30)):
@@ -411,6 +560,8 @@ async def remind(t: datetime) -> None:
     cur, prev = days.get(t.date(), "")[i:i + 1], days.get(before.date(), "")[before.hour * 2 + before.minute // 30:][:1]
     if not cur or not prev or (cur == "1") == (prev == "1"):
         return
+    if power_since and (cur == "1") != bool(dark_since()):
+        return  # світло вже дали (зазвичай раніше графіка) або його вже й так немає
     _, until = status(days, t)
     what = "увімкнуть світло" if cur == "1" else "можуть вимкнути світло" if cur == "?" else "вимкнуть світло"
     text = f"{'🔆' if cur == '1' else '🔌'} <b>О {clock(i)} {what}</b>"
@@ -440,7 +591,7 @@ async def reply_day(m: Message, shift: int, missing: str) -> None:
     if day in days:
         await send(m.chat.id, *day_card(day))
     else:
-        await m.answer(missing + stale_note(), reply_markup=KEYBOARD)
+        await m.answer(missing + stale_note(), reply_markup=keyboard(m.chat.id))
 
 
 @dp.message(CommandStart())
@@ -450,7 +601,7 @@ async def start(m: Message) -> None:
         f"Привіт! Стежу за світлом у <b>Подільську</b>, черга {QUEUE}.\n\n"
         "Напишу, щойно:\n📅 з'явиться графік на завтра\n🔄 графік зміниться\n"
         "🚨 введуть чи скасують екстрені, аварійні або стабілізаційні відключення\n\n"
-        "⏰ Можу ще нагадувати за 15 хв до перемикання: /remind\n🔕 Відписатися: /stop", reply_markup=KEYBOARD)
+        "⏰ Можу ще нагадувати за 15 хв до перемикання: /remind\n🔕 Відписатися: /stop", reply_markup=keyboard(m.chat.id))
     await today(m)
 
 
@@ -487,15 +638,13 @@ async def yesterday(m: Message) -> None:
 @dp.message(Command("week"))
 @dp.message(F.text == "📊 Тиждень")
 async def week(m: Message) -> None:
-    svg, caption, markup = week_card(0)
-    await send(m.chat.id, svg, caption, markup or KEYBOARD)
+    await send(m.chat.id, *week_card(0))
 
 
 @dp.callback_query(F.data.regexp(r"^week:\d{1,3}$"))
 async def older_week(q: CallbackQuery) -> None:
     await q.answer()
-    svg, caption, markup = week_card(int(q.data[5:]))
-    await send(q.message.chat.id, svg, caption, markup or KEYBOARD)
+    await send(q.message.chat.id, *week_card(int(q.data[5:])))
 
 
 @dp.message(Command("remind"))
@@ -503,7 +652,53 @@ async def older_week(q: CallbackQuery) -> None:
 async def toggle_remind(m: Message) -> None:
     on = await pool.fetchval("INSERT INTO subscribers (chat_id, remind) VALUES ($1, true) ON CONFLICT (chat_id) "
                              "DO UPDATE SET remind = NOT subscribers.remind RETURNING remind", m.chat.id)
-    await m.answer("⏰ Нагадуватиму за 15 хв до вимкнення й увімкнення." if on else "Нагадування вимкнено.", reply_markup=KEYBOARD)
+    await m.answer("⏰ Нагадуватиму за 15 хв до вимкнення й увімкнення." if on else "Нагадування вимкнено.", reply_markup=keyboard(m.chat.id))
+
+
+# --- Власник ---
+
+def is_owner(e: Message | CallbackQuery) -> bool:
+    return str(e.from_user.id) == ADMIN_ID
+
+
+@dp.message(Command("on", "off"), F.chat.type == "private", is_owner)
+@dp.message(F.text.in_({ON, OFF}), F.chat.type == "private", is_owner)
+async def owner_power(m: Message) -> None:
+    """Кнопка питає, коли це сталося; «/on 16:14» каже одразу."""
+    t, on, start, last = now(), m.text == ON or m.text.startswith("/on"), dark_since(), max(outs, default=None)
+    if hm := re.search(r"\s([01]?\d|2[0-3])[:.]([0-5]\d)\s*$", m.text):
+        at = t.replace(hour=int(hm[1]), minute=int(hm[2]), second=0, microsecond=0)
+        await m.answer(await owner_says(on, at - timedelta(days=at > t)), reply_markup=keyboard(m.chat.id))
+        return
+    side = "on" if on else "off"
+    if on != bool(start):  # бот так і вважає, лишається виправити час
+        if on and not last:
+            await m.answer("Світло є, відключень ще не було.", reply_markup=keyboard(m.chat.id))
+            return
+        text = (f"Бот це вже знає: {'світло є' if on else 'світла немає'} з {when(start or outs[last], t)}.\n"
+                "Якщо час інший, виберіть його, і я виправлю без нового сповіщення.")
+        first = []
+    else:
+        text = f"<b>{m.text if m.text in (ON, OFF) else ON if on else OFF}</b>\nКоли? Щойно виберете, повідомлю всіх."
+        first = [("Щойно", 0)]
+    grid = [first, [(f"{n} хв тому", n) for n in (5, 10, 15)], [(f"{n} хв тому", n) for n in (20, 30, 45)],
+            [("1 год тому", 60), ("1,5 год тому", 90), ("2 год тому", 120)],
+            [("Не зникало", "never")] if on and start else [], [("Скасувати", "cancel")]]
+    await m.answer(f"{text}\nТочний час можна написати так: <code>/{side} 16:14</code>", reply_markup=InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text=x, callback_data=f"power:{side}:{n}") for x, n in row] for row in grid if row]))
+
+
+@dp.callback_query(F.data.regexp(r"^power:(on|off):(\d{1,3}|never|cancel)$"), is_owner)
+async def owner_power_at(q: CallbackQuery) -> None:
+    await q.answer()
+    _, side, n = q.data.split(":")
+    if n == "cancel":
+        await q.message.edit_text("Скасовано, нічого не змінено.")
+        return
+    await q.message.edit_reply_markup()  # щоб другий дотик не спрацював двічі
+    minutes = int(n) if n.isdigit() else 0
+    reply = await owner_says(side == "on", now() - timedelta(minutes=minutes), minutes > 0, n == "never")
+    await q.message.edit_text(reply)
 
 
 async def who(chat: int) -> str:
@@ -522,7 +717,7 @@ async def who(chat: int) -> str:
 
 
 # лише в особистому чаті, щоб список не потрапив у групу; для решти команди ніби немає
-@dp.message(Command("users"), F.chat.type == "private", lambda m: str(m.from_user.id) == ADMIN_ID)
+@dp.message(Command("users"), F.chat.type == "private", is_owner)
 async def users(m: Message) -> None:
     rows = await pool.fetch("SELECT chat_id, remind FROM subscribers ORDER BY chat_id")
     parts = [f"👥 <b>Підписників: {len(rows)}</b>, з нагадуваннями ⏰: {sum(r['remind'] for r in rows)}\n"]
@@ -537,27 +732,35 @@ async def users(m: Message) -> None:
 
 # --- Запуск ---
 
+async def health(_: web.Request) -> web.Response:
+    """Ззовні видно, що бот живий і звідки бере графік."""
+    return web.Response(text=f"ok\nграфік: {source or 'ще немає'}")
+
+
 async def main() -> None:
-    global pool, http, banner, power_since, last_beat
+    global pool, http, banner, power_since, last_beat, by_owner
     http = aiohttp.ClientSession(headers={"User-Agent": "svitlo-bot"})
     # min_size=0 і короткі з'єднання, щоб база могла заснути; без кешу запитів працює і через pooler
     pool = await asyncpg.create_pool(DATABASE_URL, min_size=0, max_size=4, max_inactive_connection_lifetime=30, statement_cache_size=0)
     await pool.execute(SCHEMA)
     days.update({r["day"]: r["slots"] for r in await pool.fetch("SELECT day, slots FROM days")})
     banner = await pool.fetchval("SELECT value FROM meta WHERE key = 'banner'") or ""
-    outs.update({r["start"]: r["stop"] for r in await pool.fetch("SELECT start, stop FROM outages ORDER BY start")})
+    rows = await pool.fetch("SELECT start, stop, manual FROM outages ORDER BY start")
+    outs.update({r["start"]: r["stop"] for r in rows})
+    by_owner = any(r["manual"] and not r["stop"] for r in rows)
     since = await pool.fetchval("SELECT value FROM meta WHERE key = 'power_since'")
     power_since = datetime.fromisoformat(since) if since else None
     # ponytail: після перезапуску бота попередній сигнал невідомий, тож відключення, що почалося тоді, рахуємо від старту.
     # Писати кожен сигнал у базу не можна: Neon ніколи не засне й вичерпає безкоштовний ліміт.
-    last_beat = now()
+    muted = await pool.fetchval("SELECT value FROM meta WHERE key = 'muted'")
+    last_beat = None if muted else now()
     try:
         await backfill()
     except Exception as e:
         log.warning("історію не відновлено: %r", e)
 
     app = web.Application()
-    app.router.add_get("/", lambda _: web.Response(text="ok"))
+    app.router.add_get("/", health)
     if POWER_KEY:
         app.router.add_post("/power", beat)
     secret = hashlib.sha256(TOKEN.encode()).hexdigest()
